@@ -1,0 +1,270 @@
+---
+title: "Documents API — upload, download, and manage files"
+description: "REST endpoints for the ArkCase ECM service — upload files via multipart form, download by ID, list and create folders, copy, move, rename, and delete files."
+---
+
+The Documents API is backed by ArkCase's Enterprise Content Management (ECM) service, which stores files in an underlying CMIS-compatible repository (typically Alfresco). Documents are always associated with a parent object — a case file, complaint, task, or other ArkCase entity — via the container and folder model. Upload endpoints require `multipart/form-data`; the download endpoint streams the file content directly to the response.
+
+Two base paths are used:
+- `/api/v1/service/ecm` — upload, folder listing, folder creation, and file deletion.
+- `/api/v1/plugin/ecm` — file download.
+
+---
+
+## POST /api/v1/service/ecm/upload
+
+Upload one or more files and attach them to an ArkCase object.
+
+**Source:** `FileUploadAPIController.java` — `@RequestMapping(value = "/upload", method = RequestMethod.POST, consumes = MULTIPART_FORM_DATA_VALUE)`
+
+**Required privilege:** `uploadOrReplaceFile` on the parent object. The caller also needs write access to the target folder.
+
+### Query parameters
+
+<ParamField query="parentObjectType" type="string" required>
+  Type of the parent object (e.g. `"CASE_FILE"`, `"COMPLAINT"`, `"TASK"`).
+</ParamField>
+
+<ParamField query="parentObjectId" type="number" required>
+  Database ID of the parent object.
+</ParamField>
+
+<ParamField query="folderId" type="number">
+  ID of the target folder. When omitted, files are uploaded to the parent object's default container folder.
+</ParamField>
+
+<ParamField query="fileType" type="string" default="attachment">
+  ECM file type tag applied to uploaded files.
+</ParamField>
+
+<ParamField query="fileLang" type="string">
+  Language code for the uploaded file (optional).
+</ParamField>
+
+### Request body
+
+`multipart/form-data` with one or more file parts.
+
+### Response
+
+Returns a JSON array of `EcmFile` objects, one per uploaded file.
+
+<ResponseField name="fileId" type="number">
+  Database ID of the uploaded file record.
+</ResponseField>
+
+<ResponseField name="fileName" type="string">
+  Original file name.
+</ResponseField>
+
+<ResponseField name="mimeType" type="string">
+  Detected MIME type.
+</ResponseField>
+
+<ResponseField name="fileType" type="string">
+  The `fileType` value supplied in the query parameter.
+</ResponseField>
+
+<ResponseField name="cmisRepositoryId" type="string">
+  ID of the CMIS repository the file was stored in.
+</ResponseField>
+
+<ResponseField name="versionSeriesId" type="string">
+  CMIS version series ID.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  -X POST \
+  "https://arkcase.local/arkcase/api/v1/service/ecm/upload?parentObjectType=CASE_FILE&parentObjectId=1042" \
+  -F "file=@/tmp/evidence.pdf"
+```
+
+---
+
+## GET /api/v1/plugin/ecm/download
+
+Download a file by its ECM file ID. The response body is the raw file content with the appropriate `Content-Type` and `Content-Disposition` headers.
+
+**Source:** `FileDownloadAPIController.java` — `@RequestMapping(value = "/download", method = RequestMethod.GET)`
+
+**Required privilege:** `read|group-read|write|group-write` on the file.
+
+### Query parameters
+
+<ParamField query="ecmFileId" type="number" required default="0">
+  Database ID of the `EcmFile` to download.
+</ParamField>
+
+<ParamField query="inline" type="boolean" default="false">
+  When `true`, the file is served inline (browser renders it); when `false`, `Content-Disposition: attachment` is set.
+</ParamField>
+
+<ParamField query="version" type="string">
+  Specific version label to download. When omitted, the current version is returned.
+</ParamField>
+
+<ParamField query="parentObjectType" type="string">
+  Required only when `parentObjectType` is `"USER_ORG"` (profile picture). Otherwise optional.
+</ParamField>
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/ecm/download?ecmFileId=5001" \
+  -o downloaded_evidence.pdf
+```
+
+---
+
+## GET /api/v1/service/ecm/folder/{objectType}/{objectId}
+
+List the contents of an object's document folder. Returns files and subfolders in the CMIS folder associated with the given parent object.
+
+**Source:** `FolderListAPIController.java` — `@RequestMapping(value = "/folder/{objectType}/{objectId}", method = RequestMethod.GET)`
+
+**Required privilege:** `read|write|group-read|group-write` on the parent object.
+
+### Path parameters
+
+<ParamField path="objectType" type="string" required>
+  Parent object type (e.g. `"CASE_FILE"`).
+</ParamField>
+
+<ParamField path="objectId" type="number" required>
+  Parent object database ID.
+</ParamField>
+
+### Query parameters
+
+<ParamField query="s" type="string" default="name">
+  Sort field.
+</ParamField>
+
+<ParamField query="dir" type="string" default="ASC">
+  Sort direction: `"ASC"` or `"DESC"`.
+</ParamField>
+
+<ParamField query="start" type="number" default="0">
+  Zero-based start row for pagination.
+</ParamField>
+
+<ParamField query="n" type="number" default="1000">
+  Maximum number of results to return.
+</ParamField>
+
+<ParamField query="category" type="string">
+  Filter by document category. Use `"all"` to disable category filtering.
+</ParamField>
+
+### Response
+
+Returns an `AcmCmisObjectList` containing the folder's children.
+
+<ResponseField name="children" type="object[]">
+  List of files and subfolders.
+</ResponseField>
+
+<ResponseField name="totalChildren" type="number">
+  Total count of children in the folder.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/service/ecm/folder/CASE_FILE/1042?s=name&dir=ASC&n=50"
+```
+
+---
+
+## PUT /api/v1/service/ecm/folder/{parentFolderId}/{newFolderName}
+
+Create a new subfolder inside an existing folder.
+
+**Source:** `AddNewFolderAPIController.java` — `@RequestMapping(value = "/folder/{parentFolderId}/{newFolderName:.+}", method = RequestMethod.PUT)`
+
+**Required privilege:** `write|group-write` on the parent folder.
+
+### Path parameters
+
+<ParamField path="parentFolderId" type="number" required>
+  Database ID of the parent `AcmFolder` to create the subfolder inside.
+</ParamField>
+
+<ParamField path="newFolderName" type="string" required>
+  Name for the new folder. May contain dots and other characters — matched with the `{newFolderName:.+}` pattern.
+</ParamField>
+
+### Response
+
+Returns the newly created `AcmFolder` JSON object.
+
+<ResponseField name="id" type="number">
+  Database ID of the new folder.
+</ResponseField>
+
+<ResponseField name="name" type="string">
+  Folder name.
+</ResponseField>
+
+<ResponseField name="cmisFolderId" type="string">
+  CMIS node reference for the new folder.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  -X PUT \
+  "https://arkcase.local/arkcase/api/v1/service/ecm/folder/3001/Evidence"
+```
+
+---
+
+## DELETE /api/v1/service/ecm/id/{fileId}
+
+Move a file to the recycle bin (soft delete). The file is marked as deleted and moved to the recycle bin; it is not permanently removed.
+
+**Source:** `DeleteFileAPIController.java` — `@RequestMapping(value = "/id/{fileId}", method = RequestMethod.DELETE)`
+
+**Required privilege:** `write|group-write` on the file.
+
+### Path parameters
+
+<ParamField path="fileId" type="number" required>
+  Database ID of the `EcmFile` to delete.
+</ParamField>
+
+### Response
+
+```json
+{
+  "deletedFileId": 5001,
+  "name": "evidence.pdf",
+  "Message": "File successfully deleted"
+}
+```
+
+```bash
+curl -k -b cookies.txt \
+  -X DELETE \
+  https://arkcase.local/arkcase/api/v1/service/ecm/id/5001
+```
+
+---
+
+## POST /api/v1/service/ecm/file/deleteTemporary/{fileId}
+
+Move a file to the recycle bin via a POST request. Identical in effect to the DELETE endpoint above but accessible via POST for clients that do not support the DELETE method.
+
+**Source:** `DeleteFileAPIController.java` — `@RequestMapping(value = "/file/deleteTemporary/{fileId}", method = RequestMethod.POST)`
+
+**Required privilege:** `write|group-write` on the file.
+
+### Path parameters
+
+<ParamField path="fileId" type="number" required>
+  Database ID of the `EcmFile` to move to the recycle bin.
+</ParamField>
+
+```bash
+curl -k -b cookies.txt \
+  -X POST \
+  https://arkcase.local/arkcase/api/v1/service/ecm/file/deleteTemporary/5001
+```

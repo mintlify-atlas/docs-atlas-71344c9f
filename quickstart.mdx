@@ -1,80 +1,184 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with ArkCase"
+description: "Build ArkCase from source, spin up its Vagrant VM with Solr and Alfresco, deploy the WAR to Tomcat 9, and log in for the first time — all in one guide."
 ---
 
-## Get started in three steps
+This guide walks you through building ArkCase from source and running it locally against a Vagrant VM that hosts all required backing services. By the end you will have a working ArkCase instance accessible at `https://arkcase-ce.local/arkcase`.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+Make sure you have all of the following installed before you begin:
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+- **Java 8** — AdoptOpenJDK works well. ArkCase is not tested on Java 9, 10, or 11.
+- **Maven 3.5+** — [maven.apache.org](https://maven.apache.org)
+- **VirtualBox** — [virtualbox.org](https://www.virtualbox.org)
+- **Vagrant** — [vagrantup.com](https://www.vagrantup.com)
+- **Tomcat 9** — [tomcat.apache.org](https://tomcat.apache.org)
+- **Node.js 8+** — Windows and Linux: Node 8 or above. macOS: use Node 6 (Node 8 and Node 11 do not work on macOS).
+- **npm** — bundled with Node.js
+- **Yarn** — [yarnpkg.com](https://yarnpkg.com)
+- **git** — [git-scm.com](https://git-scm.com)
 
-### Step 2: Deploy your changes
+**Minimum hardware:** 16 GB RAM, 50 GB available disk space (the Vagrant VM image is 11 GB).
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+## Setup steps
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+<Steps>
+  <Step title="Build the Vagrant VM">
+    The Vagrant VM runs all the backing services ArkCase requires: Solr, ActiveMQ, MySQL, Alfresco, and Pentaho.
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    Clone the `arkcase-ce` repository and follow its setup instructions:
 
-### Step 3: Go live
+    ```bash
+    git clone https://github.com/ArkCase/arkcase-ce
+    cd arkcase-ce
+    vagrant up
+    ```
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    After the box is up, verify that the following URLs respond in your browser. ArkCase uses a self-signed TLS certificate, so you will need to accept the browser warning the first time you visit each URL:
 
-## Next steps
+    - `https://arkcase-ce.local/solr`
+    - `https://arkcase-ce.local/share`
+    - `https://arkcase-ce.local/pentaho`
+    - `https://arkcase-ce.local/VirtualViewerJavaHTML5` (a 503 response here is expected)
+  </Step>
 
-Now that you have your docs running, explore these key features:
+  <Step title="Clone and build ArkCase">
+    Clone the ArkCase repository to a directory of your choice, then build the WAR file. The `-DskipITs` flag skips integration tests; unit tests still run.
 
-<CardGroup cols={2}>
+    ```bash
+    git clone https://github.com/ArkCase/ArkCase
+    cd ArkCase
+    mvn -DskipITs clean install
+    ```
 
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
+    The build produces the WAR file at:
 
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
+    ```
+    acm-standard-applications/arkcase/target/arkcase-<version>.war
+    ```
 
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
+    The build takes a few minutes on a typical developer machine.
+  </Step>
 
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
+  <Step title="Clone the .arkcase configuration folder">
+    ArkCase reads environment-specific configuration — TLS certificates, database URLs, LDAP settings — from a separate configuration folder cloned from GitHub:
 
-</CardGroup>
+    ```bash
+    git clone https://github.com/ArkCase/.arkcase ~/.arkcase
+    ```
 
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>
+    Follow any additional setup instructions in that repository's README to initialize the folder correctly for your environment.
+  </Step>
+
+  <Step title="Start the Config Server">
+    Starting with version 3.3.1, ArkCase requires a Spring Cloud Config Server to be running before Tomcat starts. Download the latest `config-server.jar` from the [acm-config-server releases page](https://github.com/ArkCase/acm-config-server/releases), then start it:
+
+    ```bash
+    java -jar config-server-0.0.1.jar
+    ```
+
+    Replace `0.0.1` with the version you downloaded. The server listens on port **9999** by default. To use a different port, pass the `server.port` system property:
+
+    ```bash
+    java -Dserver.port=8888 -jar config-server-0.0.1.jar
+    ```
+  </Step>
+
+  <Step title="Configure Tomcat TLS">
+    ArkCase communicates over HTTPS. You need to configure Tomcat's native connector and add an SSL connector before starting the server.
+
+    **Install the Tomcat native library:**
+    - macOS: `brew install tomcat-native`
+    - Windows / Linux: download from [tomcat.apache.org/download-native.cgi](https://tomcat.apache.org/download-native.cgi)
+
+    **Edit `conf/server.xml`** — find the `AprLifecycleListener` entry and add the `useAprConnector="true"` attribute:
+
+    ```xml
+    <Listener className="org.apache.catalina.core.AprLifecycleListener" SSLEngine="on" useAprConnector="true"/>
+    ```
+
+    Then add the following connector below the existing port 8080 connector:
+
+    ```xml
+    <Connector port="8843"
+           maxThreads="150" SSLEnabled="true" secure="true" scheme="https"
+           maxHttpHeaderSize="32768"
+           connectionTimeout="40000"
+           useBodyEncodingForURI="true"
+           address="0.0.0.0">
+      <UpgradeProtocol className="org.apache.coyote.http2.Http2Protocol" />
+      <SSLHostConfig protocols="TLSv1.2" certificateVerification="none">
+        <Certificate certificateFile="${user.home}/.arkcase/acm/private/acm-arkcase.crt"
+                    certificateKeyFile="${user.home}/.arkcase/acm/private/acm-arkcase.rsa.pem"
+                    certificateChainFile="${user.home}/.arkcase/acm/private/arkcase-ca.crt"
+                    type="RSA" />
+      </SSLHostConfig>
+    </Connector>
+    ```
+
+    **Create `bin/setenv.sh`**, mark it executable (`chmod +x bin/setenv.sh`), and set its contents as follows. Replace `(PATH TO THE TOMCAT NATIVE LIBRARY)` with the actual path on your system (for example, `/usr/local/opt/tomcat-native/lib` on macOS):
+
+    ```bash
+    #!/bin/sh
+
+    ### MacOS X note: replace ${user.home} with the actual path to your home folder, e.g. /Users/dmiller
+    export JAVA_OPTS="-Djava.net.preferIPv4Stack=true -Duser.timezone=GMT  -Djavax.net.ssl.keyStorePassword=password -Djavax.net.ssl.trustStorePassword=password -Djavax.net.ssl.keyStore=${user.home}/.arkcase/acm/private/arkcase.ks -Djavax.net.ssl.trustStore=${user.home}/.arkcase/acm/private/arkcase.ts -Dspring.profiles.active=ldap -Dacm.configurationserver.propertyfile=${user.home}/.arkcase/acm/conf.yml -Xms1024M -Xmx1024M"
+
+    export NODE_ENV=development
+
+    export CATALINA_OPTS="$CATALINA_OPTS -Djava.library.path=(PATH TO THE TOMCAT NATIVE LIBRARY)"
+    # MacOS Example: export CATALINA_OPTS=/usr/local/opt/tomcat-native/lib
+
+    export CATALINA_PID=$CATALINA_HOME/temp/catalina.pid
+    ```
+
+    <Note>
+      On macOS, replace `${user.home}` throughout the script with the full absolute path to your home directory (for example, `/Users/yourname`).
+    </Note>
+  </Step>
+
+  <Step title="Deploy the WAR file">
+    Copy the WAR built in step 2 to Tomcat's `webapps/` directory and rename it to `arkcase.war`:
+
+    ```bash
+    cp acm-standard-applications/arkcase/target/arkcase-<version>.war \
+       $TOMCAT_HOME/webapps/arkcase.war
+    ```
+
+    Then start Tomcat:
+
+    ```bash
+    $TOMCAT_HOME/bin/startup.sh
+    ```
+
+    Watch the Tomcat log for startup progress:
+
+    ```bash
+    tail -f $TOMCAT_HOME/logs/catalina.out
+    ```
+
+    <Note>
+      The first startup takes 5–10 minutes as ArkCase initializes its database schema, loads Spring contexts, and indexes initial data. Subsequent starts are faster.
+    </Note>
+
+    To shut Tomcat down:
+
+    ```bash
+    $TOMCAT_HOME/bin/shutdown.sh -force
+    ```
+  </Step>
+
+  <Step title="Trust the certificate and log in">
+    Once Tomcat has started successfully, open `https://arkcase-ce.local/arkcase` in your browser. You will see a warning about the self-signed ArkCase certificate authority. Follow your operating system's procedure to trust the certificate, then reload the page.
+
+    On the login screen, use the default administrator account:
+
+    | Field    | Value                      |
+    | -------- | -------------------------- |
+    | Username | `arkcase-admin@arkcase.org` |
+    | Password | `@rKc@3e`                  |
+
+    If you see a 404 after Tomcat has started, open a GitHub issue in the ArkCase repository.
+  </Step>
+</Steps>

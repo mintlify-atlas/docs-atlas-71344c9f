@@ -1,0 +1,339 @@
+---
+title: "Case Files API — create, retrieve, and manage cases"
+description: "REST endpoints for the full case file lifecycle in ArkCase — create, retrieve by ID or number, change status, move between queues, merge, and split cases."
+---
+
+The Case Files API is the central interface for working with case records in ArkCase. It supports creating and updating cases with a JSON body or as a multipart form (with attached files), retrieving cases by numeric ID or human-readable case number, changing case status through an approval-aware workflow, moving cases between queue stages, and merging or splitting cases. All endpoints are mounted at `/api/v1/plugin/casefile` (or `/api/latest/plugin/casefile`).
+
+---
+
+## POST /api/v1/plugin/casefile
+
+Create a new case file or update an existing one. If the request body contains a non-null `id`, the endpoint updates the existing case; otherwise it creates a new one.
+
+**Source:** `SaveCaseFileAPIController.java` — `@RequestMapping(method = RequestMethod.POST)`
+
+**Required privilege:** `saveCase` on the case file (checked via `@PreAuthorize`).
+
+### Request body
+
+<ParamField body="id" type="number">
+  Database ID of the case to update. Omit or set to `null` to create a new case.
+</ParamField>
+
+<ParamField body="caseType" type="string">
+  Type of case (e.g. `"General"`). Must be a value from the configured case type lookup.
+</ParamField>
+
+<ParamField body="title" type="string">
+  Human-readable case title.
+</ParamField>
+
+<ParamField body="details" type="string">
+  Narrative description of the case.
+</ParamField>
+
+<ParamField body="priority" type="string">
+  Priority level (e.g. `"Medium"`).
+</ParamField>
+
+<ParamField body="participants" type="object[]">
+  List of participant objects assigning roles to users.
+</ParamField>
+
+<ParamField body="approvers" type="string[]">
+  List of approver user IDs. Passed to the Activiti workflow engine; not persisted to the database.
+</ParamField>
+
+### Response
+
+<ResponseField name="id" type="number">
+  Database ID of the saved case file.
+</ResponseField>
+
+<ResponseField name="caseNumber" type="string">
+  System-generated human-readable case number.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current case status (e.g. `"ACTIVE"`).
+</ResponseField>
+
+<ResponseField name="created" type="string">
+  ISO-8601 creation timestamp.
+</ResponseField>
+
+<ResponseField name="modified" type="string">
+  ISO-8601 last-modified timestamp.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/casefile \
+  -H "Content-Type: application/json" \
+  -d '{"caseType":"General","title":"Noise complaint on Main St","priority":"Medium"}'
+```
+
+---
+
+## POST /api/v1/plugin/casefile (multipart)
+
+Same as above but accepts `multipart/form-data`. The case JSON is submitted as the `casefile` part and optional files as the `files` part.
+
+**Source:** `SaveCaseFileAPIController.java` — `createCaseFileMultipart`
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/casefile \
+  -F 'casefile={"caseType":"General","title":"Evidence attached"};type=application/json' \
+  -F "files[]=@/tmp/evidence.pdf"
+```
+
+---
+
+## GET /api/v1/plugin/casefile/byId/{id}
+
+Retrieve a single case file by its database ID.
+
+**Source:** `FindCaseByIdAPIController.java` — `@RequestMapping(value = "/byId/{id}", method = RequestMethod.GET)`
+
+**Required privilege:** `viewCaseDetailsPage` on the case file.
+
+### Path parameters
+
+<ParamField path="id" type="number" required>
+  Database ID of the case file to retrieve.
+</ParamField>
+
+### Response
+
+<ResponseField name="id" type="number">
+  Database ID.
+</ResponseField>
+
+<ResponseField name="caseNumber" type="string">
+  Human-readable case number.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current status.
+</ResponseField>
+
+<ResponseField name="changeCaseStatus" type="object">
+  The most recent `ChangeCaseStatus` record for this case, if one exists.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  https://arkcase.local/arkcase/api/v1/plugin/casefile/byId/1042
+```
+
+---
+
+## GET /api/v1/plugin/casefile/bynumber
+
+Retrieve a case file by its human-readable case number.
+
+**Source:** `GetCaseByNumberAPIController.java` — `@RequestMapping(value = "/bynumber", method = RequestMethod.GET)`
+
+**Authorization:** Read access checked via `ArkPermissionEvaluator`.
+
+### Query parameters
+
+<ParamField query="caseNumber" type="string" required>
+  The human-readable case number (e.g. `"20240001"`).
+</ParamField>
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/casefile/bynumber?caseNumber=20240001"
+```
+
+---
+
+## POST /api/v1/plugin/casefile/change/status/{mode}
+
+Change the status of a case file. The `mode` path variable controls the type of status change. When `changeCaseStatusFlow` is `true` in the request body, the case enters an approval workflow instead of transitioning directly.
+
+**Source:** `ChangeCaseStatusApiController.java` — `@RequestMapping(value = "/change/status/{mode}", method = RequestMethod.POST)`
+
+### Path parameters
+
+<ParamField path="mode" type="string" required>
+  The mode of status change (e.g. `"CLOSE"`, `"REOPEN"`).
+</ParamField>
+
+### Request body
+
+<ParamField body="caseId" type="number" required>
+  Database ID of the case to change.
+</ParamField>
+
+<ParamField body="status" type="string" required>
+  The target status value.
+</ParamField>
+
+<ParamField body="changeCaseStatusFlow" type="boolean" default="false">
+  When `true`, the change goes through an Activiti approval flow rather than applying immediately.
+</ParamField>
+
+### Response
+
+```json
+{ "info": "The case file status has changed" }
+```
+
+or, when an approval flow is started:
+
+```json
+{ "info": "The case file is in approval mode" }
+```
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/casefile/change/status/CLOSE \
+  -H "Content-Type: application/json" \
+  -d '{"caseId":1042,"status":"CLOSED","changeCaseStatusFlow":false}'
+```
+
+---
+
+## GET /api/v1/plugin/casefile/enqueue/{caseId}
+
+Move a case file into the next queue stage.
+
+**Source:** `CaseFileEnqueueAPIController.java` — `@RequestMapping(value = "/enqueue/{caseId}", method = RequestMethod.GET)`
+
+### Path parameters
+
+<ParamField path="caseId" type="number" required>
+  Database ID of the case file to enqueue.
+</ParamField>
+
+### Query parameters
+
+<ParamField query="nextQueue" type="string" required>
+  Name of the queue to move the case into.
+</ParamField>
+
+<ParamField query="nextQueueAction" type="string" required>
+  Action to execute when entering the next queue (e.g. `"NEXT"`, `"RETURN"`, `"DENY"`).
+</ParamField>
+
+### Response
+
+<ResponseField name="success" type="boolean">
+  Whether the enqueue operation succeeded.
+</ResponseField>
+
+<ResponseField name="caseFile" type="object">
+  The updated `CaseFile` object (populated only when `success` is `true`).
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/casefile/enqueue/1042?nextQueue=APPROVE&nextQueueAction=NEXT"
+```
+
+---
+
+## GET /api/v1/plugin/casefile/nextPossibleQueues/{caseFileId}
+
+Return the set of queues that the case can be moved to from its current position.
+
+**Source:** `CaseFileNextPossibleQueuesAPIController.java` — `@RequestMapping(value = "/nextPossibleQueues/{caseFileId}", method = RequestMethod.GET)`
+
+### Path parameters
+
+<ParamField path="caseFileId" type="number" required>
+  Database ID of the case file.
+</ParamField>
+
+### Response
+
+<ResponseField name="defaultNextQueue" type="string">
+  The primary next queue.
+</ResponseField>
+
+<ResponseField name="defaultReturnQueue" type="string">
+  The queue to use when returning a case.
+</ResponseField>
+
+<ResponseField name="defaultDenyQueue" type="string">
+  The queue to use when denying a case.
+</ResponseField>
+
+<ResponseField name="nextPossibleQueues" type="string[]">
+  All available next queues.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  https://arkcase.local/arkcase/api/v1/plugin/casefile/nextPossibleQueues/1042
+```
+
+---
+
+## POST /api/v1/plugin/merge-casefiles
+
+Merge a source case file into a target case file. The source case is closed and its content is moved to the target.
+
+**Source:** `MergeCaseFilesAPIController.java` — `@RequestMapping({ "/api/v1/plugin/merge-casefiles", ... })` with `RequestMethod.POST`
+
+<Note>
+Note that this endpoint is under `/api/v1/plugin/merge-casefiles`, not the standard `/casefile` base path.
+</Note>
+
+### Request body
+
+<ParamField body="sourceCaseFileId" type="number" required>
+  ID of the case file to merge from. Must differ from `targetCaseFileId`.
+</ParamField>
+
+<ParamField body="targetCaseFileId" type="number" required>
+  ID of the case file to merge into.
+</ParamField>
+
+### Response
+
+Returns the updated target `CaseFile` JSON object.
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/merge-casefiles \
+  -H "Content-Type: application/json" \
+  -d '{"sourceCaseFileId":1043,"targetCaseFileId":1042}'
+```
+
+---
+
+## POST /api/v1/plugin/copyCaseFile
+
+Create a copy (split) of an existing case file. The original case is retained; a new case is created containing the selected content.
+
+**Source:** `SplitCaseFilesAPIController.java` — `@RequestMapping({ "/api/v1/plugin/copyCaseFile", ... })` with `RequestMethod.POST`
+
+<Note>
+This endpoint is under `/api/v1/plugin/copyCaseFile`.
+</Note>
+
+### Request body
+
+<ParamField body="caseFileId" type="number" required>
+  ID of the case file to split. Must not be `null`.
+</ParamField>
+
+<ParamField body="documentIds" type="number[]">
+  IDs of documents to copy into the new case file.
+</ParamField>
+
+### Response
+
+Returns the newly created `CaseFile` JSON object.
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/copyCaseFile \
+  -H "Content-Type: application/json" \
+  -d '{"caseFileId":1042,"documentIds":[5001,5002]}'
+```

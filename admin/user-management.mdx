@@ -1,0 +1,155 @@
+---
+title: "User and group management in ArkCase"
+description: "Manage users, groups, and roles in ArkCase. Learn how LDAP sync works, how to look up users, manage group membership, and assign participant roles to objects."
+---
+
+ArkCase manages users and groups through a combination of LDAP directory integration and an internal database. Users are provisioned from an LDAP directory and synchronized into the `AcmUser` JPA entity. Groups can be sourced from LDAP or created as ad-hoc groups within ArkCase itself. Role-based access is wired by mapping application roles to LDAP groups, which are then assigned sets of privileges.
+
+<Note>
+The default administrator account created during installation is `arkcase-admin@arkcase.org` with password `@rKc@3e`. Change this password before exposing ArkCase to a network.
+</Note>
+
+## User accounts
+
+User account management is handled by a set of REST controllers all living under `acm-services/acm-service-users`.
+
+### AcmUserAPIController
+
+`AcmUserAPIController` (`/api/v1/ldap/` and `/api/latest/ldap/`) handles create, read, update, and delete operations on LDAP-backed users. Key endpoints:
+
+```java
+// Check whether LDAP user editing is enabled for a directory
+GET  /api/v1/ldap/{directory}/editingEnabled
+
+// Create a new LDAP user
+POST /api/v1/ldap/{directory}/users
+
+// Edit an existing user
+PUT  /api/v1/ldap/{directory}/users/{userId}
+
+// Delete a user
+DELETE /api/v1/ldap/{directory}/users/{userId}
+
+// Clone a user (copies group memberships and settings)
+POST /api/v1/ldap/{directory}/users/{userId}
+
+// Change a user's password
+POST /api/v1/ldap/{directory}/users/{userId}/password
+```
+
+After creating or cloning a user the controller fires an `AcmLdapSyncEvent` to keep the internal user store consistent with the directory.
+
+### UserInfoAPIController
+
+`UserInfoAPIController` (`/api/v1/users` and `/api/latest/users`) returns information about the currently authenticated user:
+
+```java
+// Return full user info (name, email, privileges, language, etc.)
+GET /api/v1/users/info
+
+// Return the set of privilege keys for the current user
+GET /api/v1/users/userPrivileges
+
+// Persist a preferred language code for the current user
+POST /api/v1/users/lang/{lang}
+```
+
+The `info` endpoint reads the `AcmUser` object stored in the HTTP session and returns an `AcmUserInfoDTO` that includes the user's full name, email address, LDAP directory name, department, company, title, language code, and the set of privilege keys held by that user.
+
+### SearchUserAPIController
+
+`SearchUserAPIController` provides Solr-backed user lookup, allowing the UI and other services to search for users by name or identifier when assigning participants.
+
+## Groups
+
+Group management endpoints live in `acm-services/acm-service-users/src/main/java/com/armedia/acm/services/users/web/api/group/`:
+
+<AccordionGroup>
+  <Accordion title="AcmGroupAPIController">
+    Creates and manages ad-hoc (non-LDAP) groups. Ad-hoc groups exist only in the ArkCase database and are not written back to any directory.
+  </Accordion>
+  <Accordion title="LdapGroupAPIController">
+    Creates and manages groups in the LDAP directory. Changes are written to the directory and then reflected in ArkCase after the next sync.
+  </Accordion>
+  <Accordion title="GetGroupMembersAPIController">
+    Lists the members of a given group. Used by the UI to show group membership before assigning participants.
+  </Accordion>
+  <Accordion title="AdHocGroupMembersAPIController">
+    Adds and removes members from ad-hoc groups without writing to LDAP.
+  </Accordion>
+  <Accordion title="SearchGroupAPIController">
+    Provides Solr-backed group search, supporting the participant picker and role-to-group assignment screens.
+  </Accordion>
+  <Accordion title="SupervisorGroupAPIController / GetGroupSupervisorAPIController">
+    Reads and sets the supervisor relationship for a group, used by workflow and escalation rules.
+  </Accordion>
+</AccordionGroup>
+
+`GetUsersByGroupAPIController` (`/api/v1/ldap/`) lets callers retrieve all users belonging to a specific LDAP group, which is used when populating participant lists.
+
+## LDAP synchronization
+
+`LdapSyncAPIController` (`/api/v1/ldap` and `/api/latest/ldap`) exposes two sync endpoints:
+
+```java
+// Partial sync: only changes since the last sync
+POST /api/v1/ldap/{directory}/partial-sync
+
+// Full sync: re-imports the entire directory
+POST /api/v1/ldap/{directory}/full-sync
+```
+
+Both endpoints look up the `AcmLdapSyncConfig` bean named `{directory}_sync` from the Spring context and delegate to `LdapSyncService.initiateSync()`. Passing `false` to `initiateSync` performs a partial sync; `true` performs a full sync.
+
+The `{directory}` path variable matches the directory identifier configured in the `.arkcase` LDAP configuration files (for example, `armedia` or `openldap`).
+
+<Tip>
+Run a partial sync after adding or modifying a small number of users. Reserve full syncs for initial setup or after bulk directory changes, as they are significantly slower.
+</Tip>
+
+## Participant types
+
+The `AcmParticipantTypes` enum (`acm-core-api`) defines the categories of entities that can be assigned as participants on an object:
+
+```java
+public enum AcmParticipantTypes
+{
+    SINGLE_USER,
+    MULTIPLE_USERS,
+    SINGLE_LDAP_GROUP,
+    MULTIPLE_LDAP_GROUPS,
+    SINGLE_APPLICATION_ROLE,
+    MULTIPLE_APPLICATION_ROLES
+}
+```
+
+The `ParticipantTypes` interface in `acm-service-participants` defines the string constants used as the `participantType` field on an `AcmParticipant` record:
+
+```java
+String APPROVER     = "approver";
+String READER       = "reader";
+String ASSIGNEE     = "assignee";
+String FOLLOWER     = "follower";
+String OWNING_GROUP = "owning group";
+```
+
+Each `AcmParticipant` row in the `acm_participant` table links a user or group LDAP ID (`cm_participant_ldap_id`) to an object by type and ID (`cm_object_type`, `cm_object_id`), along with a list of `AcmParticipantPrivilege` records that define what the participant can do on that specific object.
+
+## Roles and privileges
+
+ArkCase uses a role-to-group-to-privilege chain managed by `acm-service-functional-access-control`:
+
+<Steps>
+  <Step title="Define application roles">
+    Roles are listed in `ApplicationRolesConfig`. Examples include `ROLE_ADMINISTRATOR`, `ROLE_INVESTIGATOR`, and `ROLE_SUPERVISOR`.
+  </Step>
+  <Step title="Map roles to groups">
+    `ApplicationRolesToGroupsConfig` stores a map of role names to lists of LDAP or ad-hoc group names. This mapping is saved through `FunctionalAccessServiceImpl.saveApplicationRolesToGroups()` and persisted to the config server.
+  </Step>
+  <Step title="Map roles to privileges">
+    `ApplicationRolesToPrivilegesConfig` maps each role to the set of privilege keys it grants. `FunctionalAccessServiceImpl.getRolesByPrivilege()` reverses this map to answer "which roles have this privilege?".
+  </Step>
+  <Step title="Enforce at the API layer">
+    Controllers use Spring Security's `@PreAuthorize` annotations or session-level privilege checks (the `acm_privileges` session attribute populated at login) to allow or deny access to specific operations.
+  </Step>
+</Steps>

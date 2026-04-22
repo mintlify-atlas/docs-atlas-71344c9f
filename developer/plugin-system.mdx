@@ -1,0 +1,269 @@
+---
+title: "ArkCase plugin system and extension model"
+description: "Learn how ArkCase's plugin system works: AcmPlugin registration, URL privileges, supported object types, and the plugin manager service."
+---
+
+ArkCase is built around a plugin architecture that lets independent modules contribute object types, REST endpoints, and access-control rules to the running application without modifying core code. Each plugin is a standard Maven module that declares a Spring bean of type `AcmPlugin`; the plugin manager discovers and registers every such bean at startup by scanning the `ApplicationContext`.
+
+## What is an AcmPlugin?
+
+`AcmPlugin` (`com.armedia.acm.pluginmanager.model.AcmPlugin`) is the central descriptor for a plugin. It implements `Serializable` and carries four key fields:
+
+```java
+// acm-services/acm-service-plugin-manager/src/main/java/com/armedia/acm/pluginmanager/model/AcmPlugin.java
+
+public class AcmPlugin implements Serializable
+{
+    /** Internal name. */
+    private String pluginName;
+
+    private AcmPluginConfigBean pluginConfig;
+
+    private ConfigurationPropertyService configurationPropertyService;
+
+    /**
+     * Privileges supported by the plugin. Each plugin may have its own set
+     * of unique privileges.
+     */
+    private List<AcmPluginPrivilege> privileges;
+
+    /**
+     * ObjectTypes supported by the plugin. Each plugin may support one or
+     * more Object Types.
+     */
+    private List<String> suportedObjectTypesNames;
+
+    /**
+     * The privilege required to execute each URL exported by this plugin.
+     * Each Spring MVC request mapping needs an entry in this list.
+     */
+    private List<AcmPluginUrlPrivilege> urlPrivileges;
+}
+```
+
+<Note>
+The field name `suportedObjectTypesNames` (one `p`) matches the source exactly — it is a known typo in the codebase.
+</Note>
+
+Each privilege is represented by `AcmPluginPrivilege`, which pairs a privilege name with the list of application roles that hold it:
+
+```java
+// acm-services/acm-service-plugin-manager/src/main/java/com/armedia/acm/pluginmanager/model/AcmPluginPrivilege.java
+
+public class AcmPluginPrivilege
+{
+    private String privilegeName;
+    private List<String> applicationRolesWithPrivilege;
+}
+```
+
+Application roles are logical user groups. The `acm-user-login` module translates LDAP group names into application roles via the `applicationRoleToUserGroup.properties` file, so the same privilege configuration works regardless of the underlying directory structure.
+
+## Plugin registration
+
+`AcmPluginManager` (`com.armedia.acm.pluginmanager.service.AcmPluginManager`) implements `ApplicationContextAware`. When Spring finishes initializing the context it calls `setApplicationContext`, which finds every bean of type `AcmPlugin` and adds it to an internal collection:
+
+```java
+// acm-services/acm-service-plugin-manager/src/main/java/com/armedia/acm/pluginmanager/service/AcmPluginManager.java
+
+@Override
+public void setApplicationContext(ApplicationContext applicationContext) throws BeansException
+{
+    Map<String, AcmPlugin> plugins = applicationContext.getBeansOfType(AcmPlugin.class);
+
+    log.info("{} plugin(s) found.", plugins.size());
+
+    plugins.forEach((key, value) -> {
+        log.debug("Registering plugin '{}' of type '{}'.", key, value.getClass().getName());
+        registerPlugin(value);
+    });
+}
+
+public synchronized Collection<AcmPlugin> getAcmPlugins()
+{
+    return Collections.unmodifiableCollection(acmPlugins);
+}
+```
+
+The `AcmPluginManager` bean itself is defined in `spring-library-plugin-manager.xml`:
+
+```xml
+<!-- acm-services/acm-service-plugin-manager/src/main/resources/spring/spring-library-plugin-manager.xml -->
+
+<bean id="acmPluginManager"
+      class="com.armedia.acm.pluginmanager.service.AcmPluginManager"/>
+```
+
+Plugin configuration properties are backed by Spring Cloud Config Server (introduced in ArkCase 3.3.1). Each plugin declares a `*Config.java` POJO whose fields are populated by the config server. The `pluginConfig` property on `AcmPlugin` holds a reference to this POJO. The deprecated `getPluginProperties()` method previously returned a flat `Map<String, Object>` but was replaced in favour of direct injection of the typed config bean.
+
+## URL-level access control
+
+Every REST URL a plugin exposes must be listed in its `urlPrivileges` collection so the interceptor knows which privilege is required to call it.
+
+`AcmPluginUrlPrivilege` (`com.armedia.acm.pluginmanager.model.AcmPluginUrlPrivilege`) binds a URL pattern to an HTTP method and a required privilege:
+
+```java
+// acm-services/acm-service-plugin-manager/src/main/java/com/armedia/acm/pluginmanager/model/AcmPluginUrlPrivilege.java
+
+public class AcmPluginUrlPrivilege
+{
+    private String url;
+    private HttpMethod httpMethod;
+    private AcmPluginPrivilege requiredPrivilege;
+    private String[] urlPathVariables;   // derived from url at set time
+
+    public boolean matches(String incomingUrl, String method) { ... }
+}
+```
+
+The `matches` method handles Spring MVC path variables (segments wrapped in `{` `}`) and strips `.json` / `.xml` / `.html` file extensions before comparing path segments.
+
+`AcmPluginRoleBasedAccessInterceptor` (`com.armedia.acm.pluginmanager.web.AcmPluginRoleBasedAccessInterceptor`) implements `AsyncHandlerInterceptor` and runs on every request under the `/plugin` namespace. Its `preHandle` method:
+
+1. Allows through requests that carry an `acm_email_ticket` or `EXT_TRANS_ID` query parameter after validating the token.
+2. Reads `acm_privileges` from the HTTP session — a `Map<String, Boolean>` populated by the login-success handler.
+3. Iterates the privilege-to-URL map from `ApplicationPluginPrivilegesConfig` and calls `AcmPluginUrlPrivilege.matches()` to find the applicable privilege.
+4. Throws `AcmNotAuthorizedException` (HTTP 403) if the user does not hold the required privilege.
+
+```java
+// acm-services/acm-service-plugin-manager/src/main/java/com/armedia/acm/pluginmanager/web/AcmPluginRoleBasedAccessInterceptor.java
+
+Map<String, Boolean> userPrivileges =
+        (Map<String, Boolean>) session.getAttribute("acm_privileges");
+
+Map<String, Map<String, List<String>>> urlPrivileges =
+        pluginPrivilegesConfig.getPluginPrivilegeToUrls();
+
+boolean hasPrivilege = determinePrivilege(
+        method, request.getServletPath(), userPrivileges, urlPrivileges);
+
+if (!hasPrivilege)
+{
+    throw new AcmNotAuthorizedException(request.getServletPath());
+}
+```
+
+## Built-in plugins
+
+The `acm-plugins/acm-default-plugins` directory contains the plugins bundled with every ArkCase installation:
+
+<AccordionGroup>
+  <Accordion title="acm-case-file-plugin">
+    Manages case files (`CASE_FILE` object type). Provides the save/status-change pipeline and the queue system. Plugin bean name: `acmCasePlugin`.
+  </Accordion>
+  <Accordion title="acm-task-plugin">
+    Manages Activiti-backed tasks (`TASK` object type). Plugin bean name: `taskPlugin`.
+  </Accordion>
+  <Accordion title="acm-complaint-plugin">
+    Manages complaints as a first-class object type.
+  </Accordion>
+  <Accordion title="acm-admin-plugin">
+    Administration screens and configuration endpoints.
+  </Accordion>
+  <Accordion title="acm-audit-plugin">
+    Audit trail: captures and queries `AcmEvent` records.
+  </Accordion>
+  <Accordion title="acm-dashboard-plugin">
+    Configurable dashboard widgets.
+  </Accordion>
+  <Accordion title="acm-billing-plugin">
+    Billing invoice generation and event listeners.
+  </Accordion>
+  <Accordion title="acm-analytics-plugin / acm-analytics-audit-plugin">
+    Reporting and analytics data pipelines.
+  </Accordion>
+  <Accordion title="acm-report-plugin">
+    Pentaho report integration.
+  </Accordion>
+  <Accordion title="acm-business-process-plugin">
+    Buckslip / workflow management via Activiti.
+  </Accordion>
+  <Accordion title="acm-consultation-plugin">
+    Consultation request object type.
+  </Accordion>
+  <Accordion title="acm-document-repository-plugin">
+    Document repository management.
+  </Accordion>
+  <Accordion title="acm-person-plugin">
+    People and organisation records.
+  </Accordion>
+  <Accordion title="acm-profile-plugin">
+    User profile management.
+  </Accordion>
+  <Accordion title="acm-object-association-plugin">
+    Cross-object associations.
+  </Accordion>
+  <Accordion title="acm-object-lock-plugin">
+    Pessimistic locking for concurrent edits.
+  </Accordion>
+  <Accordion title="acm-addressable-plugin">
+    Postal address sub-records shared across object types.
+  </Accordion>
+  <Accordion title="acm-category-plugin">
+    Hierarchical categorisation tags.
+  </Accordion>
+  <Accordion title="acm-phone-home-plugin">
+    Anonymous usage telemetry.
+  </Accordion>
+  <Accordion title="acm-state-of-arkcase-plugin">
+    System-health dashboard for administrators.
+  </Accordion>
+</AccordionGroup>
+
+## Adding a new plugin
+
+The case-file plugin (`spring-library-case-file.xml`) is the canonical reference for how a plugin registers itself. The `acmCasePlugin` bean definition shows the minimal required properties:
+
+```xml
+<!-- Taken from acm-plugins/acm-default-plugins/acm-case-file-plugin/
+     src/main/resources/spring/spring-library-case-file.xml -->
+
+<bean id="acmCasePlugin" class="com.armedia.acm.pluginmanager.model.AcmPlugin">
+    <property name="pluginName" value="ACM Case Files"/>
+    <property name="pluginConfig" ref="caseConfig"/>
+    <property name="suportedObjectTypesNames">
+        <list>
+            <value>CASE_FILE</value>
+        </list>
+    </property>
+    <property name="configurationPropertyService" ref="configurationPropertyService"/>
+</bean>
+```
+
+The task plugin follows the same pattern:
+
+```xml
+<!-- acm-plugins/acm-default-plugins/acm-task-plugin/
+     src/main/resources/spring/spring-library-task.xml -->
+
+<bean id="taskPlugin" class="com.armedia.acm.pluginmanager.model.AcmPlugin">
+    <property name="pluginName" value="Task Plugin"/>
+    <property name="configurationPropertyService" ref="configurationPropertyService"/>
+    <property name="pluginConfig" ref="taskConfig"/>
+    <property name="suportedObjectTypesNames">
+        <list>
+            <value>TASK</value>
+        </list>
+    </property>
+</bean>
+```
+
+To add a new plugin, follow these steps:
+
+<Steps>
+  <Step title="Create a Maven module">
+    Add a new Maven module under `acm-plugins/acm-default-plugins/` (or a separate repository). Declare a dependency on `acm-service-plugin-manager`.
+  </Step>
+  <Step title="Write a Spring context file">
+    Place a Spring XML file under `src/main/resources/spring/`. Define your `AcmPlugin` bean with `pluginName` and `suportedObjectTypesNames`.
+  </Step>
+  <Step title="Declare privileges">
+    Add `AcmPluginPrivilege` entries to the `privileges` list and `AcmPluginUrlPrivilege` entries to the `urlPrivileges` list so that every `@RequestMapping` in your controllers is covered.
+  </Step>
+  <Step title="Implement REST controllers">
+    Annotate controllers with `@Controller` and `@RequestMapping`. Secure methods with `@PreAuthorize` expressions referencing the privilege names defined in the previous step.
+  </Step>
+  <Step title="Register URL privileges in Spring Cloud Config">
+    Add the privilege-to-URL mappings to the configuration server so `ApplicationPluginPrivilegesConfig` picks them up at runtime.
+  </Step>
+</Steps>

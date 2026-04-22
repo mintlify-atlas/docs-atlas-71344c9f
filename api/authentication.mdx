@@ -1,0 +1,102 @@
+---
+title: "Authenticating with the ArkCase API"
+description: "ArkCase uses session-based and token-based authentication. Learn how to log in, use authentication tokens, and pass credentials in API requests."
+---
+
+ArkCase supports three authentication mechanisms: session-based login (the primary web UI flow), short-lived API tokens, and HTTP Basic authentication for machine-to-machine integrations. All three are handled by a single Spring Security filter, `AcmBasicAndTokenAuthenticationFilter`, which inspects each incoming request and applies the appropriate strategy.
+
+<Warning>
+ArkCase development installations use a self-signed TLS certificate. When testing with curl, use the `-k` flag to bypass certificate validation. In production, install a trusted certificate and remove `-k`.
+</Warning>
+
+## Session-based authentication
+
+The most common method for interactive API use is to POST credentials to the ArkCase login endpoint, receive a session cookie, and include that cookie on subsequent requests.
+
+<Steps>
+  <Step title="POST to the login endpoint">
+    Submit your username and password as form data to `/arkcase/login`.
+
+    ```bash
+    curl -k -c cookies.txt -X POST \
+      https://arkcase.local/arkcase/login \
+      -d "username=admin&password=ArkCase" \
+      -L
+    ```
+
+    The `-c cookies.txt` flag saves the `JSESSIONID` session cookie to a file.
+  </Step>
+  <Step title="Include the session cookie in subsequent requests">
+    Pass the cookie file with `-b` on every subsequent request.
+
+    ```bash
+    curl -k -b cookies.txt \
+      https://arkcase.local/arkcase/api/v1/plugin/casefile/byId/1001
+    ```
+  </Step>
+</Steps>
+
+## Token-based authentication
+
+The `acm-service-authentication-token` module provides short-lived API tokens. A token is obtained by calling the token endpoint with Basic authentication and then passed as the `acm_ticket` query parameter on subsequent requests.
+
+### Obtain a token
+
+```bash
+curl -k -u admin:ArkCase \
+  https://arkcase.local/arkcase/api/v1/authenticationtoken
+```
+
+The response body is a plain-text token string, for example:
+
+```
+eyJhbGciOiJSUzI1NiJ9...
+```
+
+### Use the token
+
+Append `acm_ticket=<token>` as a query parameter:
+
+```bash
+curl -k \
+  "https://arkcase.local/arkcase/api/v1/plugin/casefile/byId/1001?acm_ticket=eyJhbGciOiJSUzI1NiJ9..."
+```
+
+The `AcmBasicAndTokenAuthenticationFilter` detects the `acm_ticket` parameter and resolves it to the cached `Authentication` object via `AuthenticationTokenService`.
+
+## HTTP Basic authentication
+
+Standard HTTP Basic authentication is supported for all API endpoints. The filter (`AcmBasicAndTokenAuthenticationFilter`) delegates Basic auth requests to Spring Security's native `BasicAuthenticationFilter`.
+
+```bash
+curl -k -u admin:ArkCase \
+  https://arkcase.local/arkcase/api/v1/plugin/casefile/byId/1001
+```
+
+<Note>
+Basic auth sends credentials on every request. For long-running integrations consider obtaining a token once and reusing it until it expires.
+</Note>
+
+## Client certificate authentication
+
+ArkCase also supports mutual TLS (client certificate) authentication. When a request arrives with a `javax.servlet.request.X509Certificate` attribute, the filter extracts the Common Name from the certificate and authenticates the corresponding ArkCase user.
+
+## Authorization
+
+Individual endpoints are protected by Spring Security's `@PreAuthorize` annotations. For example, the `SaveCaseFileAPIController` requires:
+
+```java
+@PreAuthorize("#in.id == null or hasPermission(#in.id, 'CASE_FILE', 'saveCase')")
+```
+
+If the authenticated user lacks the required privilege, the server returns HTTP `403 Forbidden`.
+
+## Authentication filter detection order
+
+The filter (`AcmBasicAndTokenAuthenticationFilter`) checks request attributes in this priority order:
+
+1. `acm_ticket` query parameter → token authentication
+2. `acm_wopi_ticket` query parameter → WOPI token authentication (file access)
+3. `javax.servlet.request.X509Certificate` attribute → client certificate authentication
+4. `Authorization: Basic ...` header → HTTP Basic authentication
+5. No match → pass through (existing session used if present)

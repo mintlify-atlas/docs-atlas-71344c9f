@@ -1,0 +1,361 @@
+---
+title: "Notifications API — manage alerts and send email"
+description: "REST endpoints for ArkCase notifications: list unread popups, create records, delete by ID, and send emails with attachments, links, or embedded content."
+---
+
+The Notifications API covers two overlapping concerns: in-app notification records (stored in the database and surfaced in the ArkCase UI) and email dispatch. Notification records track actions, statuses, and links to parent objects. Email endpoints allow sending messages with attachments, mention emails, and manual emails with rich bodies. All notification CRUD endpoints are at `/api/v1/plugin/notification`; email endpoints are at `/api/v1/service/notification/email`.
+
+---
+
+## POST /api/v1/plugin/notification
+
+Create or update a notification record. The endpoint persists the `Notification` object and publishes an audit event.
+
+**Source:** `SaveNotificationAPIController.java` — `@RequestMapping(method = RequestMethod.POST)`
+
+### Request body
+
+<ParamField body="id" type="number">
+  Database ID of an existing notification to update. Omit to create a new record.
+</ParamField>
+
+<ParamField body="action" type="string">
+  The action string describing what triggered this notification (e.g. `"CASE_FILE.created"`).
+</ParamField>
+
+<ParamField body="user" type="string">
+  Target user ID for the notification.
+</ParamField>
+
+<ParamField body="status" type="string">
+  Notification status.
+</ParamField>
+
+<ParamField body="note" type="string">
+  Human-readable notification text.
+</ParamField>
+
+<ParamField body="type" type="string">
+  Notification type (e.g. `"popup"`, `"email"`).
+</ParamField>
+
+<ParamField body="data" type="string">
+  Arbitrary JSON payload attached to the notification.
+</ParamField>
+
+### Response
+
+<ResponseField name="id" type="number">
+  Database ID of the saved notification.
+</ResponseField>
+
+<ResponseField name="action" type="string">
+  Notification action.
+</ResponseField>
+
+<ResponseField name="user" type="string">
+  Target user.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Notification status.
+</ResponseField>
+
+<ResponseField name="created" type="string">
+  ISO-8601 creation timestamp.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/notification \
+  -H "Content-Type: application/json" \
+  -d '{
+    "action": "CASE_FILE.created",
+    "user": "ann-acm",
+    "status": "UNREAD",
+    "note": "Case 20240001 has been created.",
+    "type": "popup"
+  }'
+```
+
+---
+
+## GET /api/v1/plugin/notification/{user}
+
+List all notification records for a given user. Returns records from the database (not from Solr).
+
+**Source:** `ListAllNotificationsAPIController.java` — `@RequestMapping(value = "/{user:.+}", method = RequestMethod.GET)`
+
+### Path parameters
+
+<ParamField path="user" type="string" required>
+  User ID whose notifications should be listed. May contain dots — matched with `{user:.+}`.
+</ParamField>
+
+### Response
+
+Returns a JSON array of `Notification` objects.
+
+<ResponseField name="id" type="number">
+  Notification database ID.
+</ResponseField>
+
+<ResponseField name="action" type="string">
+  Notification action.
+</ResponseField>
+
+<ResponseField name="user" type="string">
+  Target user ID.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current notification status.
+</ResponseField>
+
+<ResponseField name="note" type="string">
+  Notification text.
+</ResponseField>
+
+<ResponseField name="created" type="string">
+  ISO-8601 creation timestamp.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  https://arkcase.local/arkcase/api/v1/plugin/notification/ann-acm
+```
+
+---
+
+## GET /api/v1/plugin/notification/{user}/popup
+
+Retrieve unread popup notifications for a user via Solr. The query targets `object_type_s:NOTIFICATION AND type_lcs:popup` excluding already-read records. As a side effect, all returned notifications are marked as read in the database.
+
+**Source:** `GetUnreadPopupNotificationsForUserAPIController.java` — `@RequestMapping(value = "/{user}/popup", method = RequestMethod.GET)`
+
+### Path parameters
+
+<ParamField path="user" type="string" required>
+  User ID to retrieve popup notifications for.
+</ParamField>
+
+### Query parameters
+
+<ParamField query="s" type="string" default="">
+  Solr sort specification.
+</ParamField>
+
+<ParamField query="start" type="number" default="0">
+  Zero-based result offset.
+</ParamField>
+
+<ParamField query="n" type="number" default="10">
+  Maximum number of results.
+</ParamField>
+
+### Response
+
+Raw Solr JSON from the `ADVANCED_SEARCH` core, filtered to unread popup notifications for the user.
+
+<Note>
+Calling this endpoint marks the returned notifications as read (`state = "READ"`) in the database. Do not poll this endpoint at high frequency.
+</Note>
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/notification/ann-acm/popup?n=5"
+```
+
+---
+
+## DELETE /api/v1/plugin/notification/{notificationId}
+
+Delete a notification record by its database ID.
+
+**Source:** `DeleteNotificationByIdAPIController.java` — `@RequestMapping(value = "/{notificationId}", method = RequestMethod.DELETE)`
+
+### Path parameters
+
+<ParamField path="notificationId" type="number" required>
+  Database ID of the notification to delete.
+</ParamField>
+
+### Response
+
+```json
+{ "deletedNotificationId": 8001 }
+```
+
+```bash
+curl -k -b cookies.txt \
+  -X DELETE \
+  https://arkcase.local/arkcase/api/v1/plugin/notification/8001
+```
+
+---
+
+## POST /api/v1/service/notification/email/withattachments
+
+Send an email with one or more file attachments via the configured notification sender.
+
+**Source:** `SendEmailWithAttachmentsAPIController.java` — `@RequestMapping(value = "/withattachments", method = RequestMethod.POST)`
+
+### Request body
+
+<ParamField body="emailAddresses" type="string[]" required>
+  List of recipient email addresses.
+</ParamField>
+
+<ParamField body="subject" type="string" required>
+  Email subject line.
+</ParamField>
+
+<ParamField body="body" type="string">
+  Email body text.
+</ParamField>
+
+<ParamField body="attachmentIds" type="number[]">
+  List of `EcmFile` database IDs to attach.
+</ParamField>
+
+<ParamField body="header" type="string">
+  Optional header text included in the email template.
+</ParamField>
+
+<ParamField body="footer" type="string">
+  Optional footer text included in the email template.
+</ParamField>
+
+### Response
+
+Echoes back the submitted `EmailWithAttachmentsDTO` object on success.
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/service/notification/email/withattachments \
+  -H "Content-Type: application/json" \
+  -d '{
+    "emailAddresses": ["recipient@example.com"],
+    "subject": "Case 20240001 update",
+    "body": "Please review the attached documents.",
+    "attachmentIds": [5001, 5002]
+  }'
+```
+
+---
+
+## POST /api/v1/plugin/notification/mentions
+
+Send a mention email to notify users who were @-mentioned in a comment or note.
+
+**Source:** `SaveNotificationAPIController.java` — `@RequestMapping(value = "/mentions", method = RequestMethod.POST)`
+
+### Request body
+
+<ParamField body="emailAddresses" type="string[]" required>
+  List of email addresses of mentioned users.
+</ParamField>
+
+<ParamField body="subject" type="string">
+  Email subject.
+</ParamField>
+
+<ParamField body="body" type="string">
+  Email body containing the comment text with the mention context.
+</ParamField>
+
+<ParamField body="objectType" type="string">
+  Type of the object in which the mention occurred.
+</ParamField>
+
+<ParamField body="objectId" type="string">
+  ID of the object in which the mention occurred.
+</ParamField>
+
+### Response
+
+Echoes back the submitted `EmailMentionsDTO` object.
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/notification/mentions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "emailAddresses": ["ann-acm@example.com"],
+    "subject": "You were mentioned in Case 20240001",
+    "body": "@ann-acm please review the evidence.",
+    "objectType": "CASE_FILE",
+    "objectId": "1042"
+  }'
+```
+
+---
+
+## POST /api/v1/plugin/notification/manualEmail
+
+Compose and send a manual email as a notification record. The notification is built via `NotificationService` and persisted. The email is dispatched asynchronously by the notification pipeline.
+
+**Source:** `SaveNotificationAPIController.java` — `@RequestMapping(value = "/manualEmail", method = RequestMethod.POST)`
+
+### Request body
+
+<ParamField body="emailAddresses" type="string[]" required>
+  List of primary recipient email addresses.
+</ParamField>
+
+<ParamField body="ccEmailAddresses" type="string[]">
+  CC recipient email addresses.
+</ParamField>
+
+<ParamField body="bccEmailAddresses" type="string[]">
+  BCC recipient email addresses.
+</ParamField>
+
+<ParamField body="subject" type="string" required>
+  Email subject line.
+</ParamField>
+
+<ParamField body="body" type="string">
+  Email body (HTML or plain text).
+</ParamField>
+
+<ParamField body="objectType" type="string" required>
+  Type of the ArkCase object this email relates to.
+</ParamField>
+
+<ParamField body="objectId" type="string" required>
+  ID (as a string) of the related ArkCase object.
+</ParamField>
+
+<ParamField body="objectNumber" type="string">
+  Human-readable identifier of the related object.
+</ParamField>
+
+<ParamField body="modelReferenceName" type="string">
+  Template reference name used to derive the notification title.
+</ParamField>
+
+<ParamField body="attachmentIds" type="number[]">
+  IDs of `EcmFile` records to attach. The latest version of each file is included.
+</ParamField>
+
+### Response
+
+Returns HTTP `200` with no body on success.
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/notification/manualEmail \
+  -H "Content-Type: application/json" \
+  -d '{
+    "emailAddresses": ["external@example.com"],
+    "ccEmailAddresses": [],
+    "bccEmailAddresses": [],
+    "subject": "Update on your case",
+    "body": "Your case has been updated. Please see the attached documents.",
+    "objectType": "CASE_FILE",
+    "objectId": "1042",
+    "objectNumber": "20240001",
+    "attachmentIds": [5001]
+  }'
+```

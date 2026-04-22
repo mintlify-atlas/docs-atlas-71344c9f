@@ -1,0 +1,161 @@
+---
+title: "Document management with Alfresco ECM"
+description: "Upload, version, organize, and manage documents in ArkCase via its Alfresco ECM integration. Learn about folders, file operations, and access control."
+---
+
+ArkCase integrates with Alfresco as its Enterprise Content Management (ECM) backend through the Apache Chemistry OpenCMIS client. The `acm-service-ecm` module exposes this integration as a set of Spring MVC controllers mounted at `/api/latest/service/ecm` and `/api/latest/plugin/ecm`. Every file stored in ArkCase is represented by an `EcmFile` JPA entity that records the Alfresco CMIS object ID (`versionSeriesId`), CMIS repository ID, file name, type, and language alongside ArkCase-specific metadata. Files are organized into `AcmFolder` objects linked to `AcmContainer` instances that are attached to parent objects (case files, complaints, tasks, and so on).
+
+## Uploading documents
+
+`FileUploadAPIController` (`POST /api/latest/service/ecm/upload`) handles all file uploads. The caller must have the `uploadOrReplaceFile` permission on the parent object, and write permission on the target folder.
+
+```
+POST /api/latest/service/ecm/upload
+Content-Type: multipart/form-data
+
+parentObjectType=CASE_FILE
+parentObjectId=1001
+folderId=500          (optional — defaults to the container's root folder)
+fileType=attachment   (optional — defaults to "attachment")
+fileLang=en           (optional)
+<binary file parts>
+```
+
+The controller resolves the target `AcmFolder`: if `folderId` is provided it looks the folder up directly; otherwise it calls `EcmFileService.getOrCreateContainer(parentObjectType, parentObjectId)` to find or create the container and uses its root folder. Folder write permission is checked with `ArkPermissionEvaluator.hasPermission(authentication, folder.getId(), "FOLDER", "write|group-write")` before the upload proceeds.
+
+### Chunked uploads
+
+For large files, use the chunked upload endpoint:
+
+```
+POST /api/latest/service/ecm/uploadChunks?isFileChunk=true&folderId=500&uuid=<uuid>
+```
+
+When `isFileChunk` is `false` the file is uploaded in a single pass. When `true` each request carries one chunk; the `uuid` parameter is used to correlate chunks. After all chunks have been uploaded, call the merge endpoint:
+
+```
+POST /api/latest/service/ecm/mergeChunks
+Content-Type: application/json
+
+{
+  "objectType": "CASE_FILE",
+  "objectId": 1001,
+  "folderId": 500,
+  "existingFileId": null
+}
+```
+
+Setting `existingFileId` to an existing `EcmFile` ID causes the merge to create a new version of that file rather than a new document.
+
+## Downloading documents
+
+`FileDownloadAPIController` (`GET /api/latest/plugin/ecm/download`) streams file content to the HTTP response. The caller needs `read`, `group-read`, `write`, or `group-write` permission on the file.
+
+```
+GET /api/latest/plugin/ecm/download?ecmFileId=200&inline=false&version=1.0
+```
+
+| Parameter | Required | Default | Notes |
+|---|---|---|---|
+| `ecmFileId` | Yes | — | Primary key of the `EcmFile` |
+| `inline` | No | `false` | `true` renders in-browser; `false` forces download |
+| `version` | No | latest | Version label from Alfresco |
+| `parentObjectType` | No | — | Required only for `USER_ORG` profile picture bypass |
+
+After the file is streamed the controller calls `EcmFileService.publishEcmFileDownloadedEvent` for auditing.
+
+## Organizing with folders
+
+ArkCase maintains a folder hierarchy within each container. Three controllers provide folder management:
+
+<AccordionGroup>
+  <Accordion title="CreateFolderByPathAPIController">
+    Creates one or more nested folders from a slash-separated path string, creating any intermediate folders that do not already exist.
+  </Accordion>
+  <Accordion title="AddNewFolderAPIController">
+    Creates a single new child folder under a specified parent folder.
+  </Accordion>
+  <Accordion title="FolderListAPIController">
+    Lists the immediate children (files and sub-folders) of a given folder. `SubFolderListAPIController` recursively lists all descendants.
+  </Accordion>
+  <Accordion title="ContainerListAPIController">
+    Returns the full container structure for a given parent object, including the root folder and its children.
+  </Accordion>
+  <Accordion title="FolderDocumentCountAPIController">
+    Returns the count of documents in a folder, useful for rendering badges in the UI without fetching file metadata.
+  </Accordion>
+</AccordionGroup>
+
+## File operations
+
+Once a file is uploaded, ArkCase supports the following operations:
+
+| Operation | Controller | Notes |
+|---|---|---|
+| Copy | `CopyFileAPIController` | Copies a file to another folder or container |
+| Move | `MoveFileAPIController` | Moves a file to a different folder |
+| Rename | `RenameFileAPIController` | Updates the file name in Alfresco and in the `EcmFile` entity |
+| Replace | `ReplaceFileAPIController` | Uploads a new binary to replace the content of an existing file, creating a new version |
+| Delete | `DeleteFileAPIController` | Requires `write|group-write` permission on the file |
+| Set active version | `SetActiveFileVersionAPIController` | Promotes a specific version to the active (current) version |
+| Update metadata | `UpdateFileMetadataAPIController` | Updates ArkCase-side metadata (description, category, etc.) |
+| Update file type | `UpdateFileTypeAPIController` | Changes the `fileType` classification |
+| Update security field | `UpdateSecurityFieldAPIController` | Changes access classification metadata |
+| Get by ID | `GetEcmFileByIdAPIController` | Fetches the `EcmFile` entity by primary key |
+| Get total pages | `GetTotalPageCountAPIController` | Returns the rendered page count for multi-page documents |
+| List by category | `ListFileFolderByCategoryAPIController` | Filters files by category within a container |
+| Find duplicates | `FileDuplicatesAPIController` | Detects duplicate documents within a container |
+
+Folder-level equivalents exist for copy (`CopyFolderAPIController`), move (`MoveFolderAPIController`), rename (`RenameFolderAPIController`), and delete (`DeleteFolderAPIController`).
+
+## File links
+
+ArkCase supports linking a file into multiple locations without duplicating the binary in Alfresco.
+
+`CopyFileAsLinkAPIController` creates a link reference to an existing `EcmFile` inside another container or folder. `CopyFolderAsLinkAPIController` does the same for entire folder hierarchies. Both operations record the link in ArkCase's database while pointing to the same CMIS `versionSeriesId`.
+
+`GetLinkTargetEcmFileAPIController` resolves a link back to its canonical source `EcmFile`, making it possible to navigate from a linked copy to the authoritative document.
+
+## Records management
+
+Files and folders can be declared as official records through `DeclareFileFolderAPIController`:
+
+```
+POST /api/latest/service/ecm/declare/{parentObjectType}/{parentObjectId}
+Content-Type: application/json
+
+[
+  { "id": 200, "type": "FILE" },
+  { "id": 501, "type": "FOLDER" }
+]
+```
+
+The caller must have the `declareAsRecords` permission on the parent object. For each entry in the list:
+- `type: "FILE"` — calls `EcmFileService.declareFileAsRecord(fileId, authentication)`
+- `type: "FOLDER"` — calls `EcmFileService.declareFolderAsRecord(folderId, authentication, parentObjectType, parentObjectId)`
+
+Declared records are immutable in Alfresco; they cannot be modified or deleted through normal file operations.
+
+## Access control
+
+`EcmFileParticipantsAPIController` manages per-file participant entries. Participants on a file are separate from participants on the parent case file or complaint, enabling finer-grained access control — for example, restricting a sensitive attachment to a subset of case participants.
+
+`EcmFileEditingEnabledAPIController` reports whether the current user may edit a specific file, taking both file-level and parent-object-level permissions into account.
+
+<Info>
+  File permission checks use `ArkPermissionEvaluator` with the `FILE` object type. Common permission strings are `read`, `group-read`, `write`, and `group-write`. These are evaluated against the file's participant list at runtime.
+</Info>
+
+## Streaming and download
+
+For large media files (video, audio, large PDFs), use `StreamAPIController` instead of the download endpoint. It supports HTTP range requests, enabling partial content delivery and seekable playback.
+
+```
+GET /api/latest/plugin/ecm/stream/{id}?version=1.0
+```
+
+The controller requires `read`, `group-read`, `write`, or `group-write` permission on the file. If the client disconnects mid-stream, the resulting `ClientAbortException` is caught and logged silently — no error is returned to the caller.
+
+`UploadTempFilesAPIController` allows clients to stage files before attaching them to an object, which is useful in multi-step wizard forms where the object ID is not yet known at upload time.
+
+For the full REST API reference, see [Documents API](/api/documents).

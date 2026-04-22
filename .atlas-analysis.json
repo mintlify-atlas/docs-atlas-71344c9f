@@ -1,0 +1,123 @@
+{
+  "projectType": "saas",
+  "projectName": "ArkCase",
+  "projectDescription": "An open source, Java-based case management and IT modernization platform with a plugin architecture, built-in workflow engine, document management, and full-stack web UI.",
+  "theme": "maple",
+  "primaryColor": "#e37b31",
+  "lightColor": "#368fab",
+  "darkColor": "#bcd0cd",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "architecture"
+            ]
+          },
+          {
+            "group": "Core Features",
+            "pages": [
+              "features/case-management",
+              "features/task-management",
+              "features/document-management",
+              "features/complaints",
+              "features/search"
+            ]
+          },
+          {
+            "group": "Configuration & Administration",
+            "pages": [
+              "admin/configuration-server",
+              "admin/user-management",
+              "admin/access-control",
+              "admin/notifications"
+            ]
+          },
+          {
+            "group": "Developer Guide",
+            "pages": [
+              "developer/plugin-system",
+              "developer/pipeline-handlers",
+              "developer/extending-arkcase",
+              "developer/build-and-deploy"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/alfresco",
+              "integrations/activemq",
+              "integrations/email",
+              "integrations/ldap"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Overview",
+            "pages": [
+              "api/overview",
+              "api/authentication"
+            ]
+          },
+          {
+            "group": "Case & Complaint APIs",
+            "pages": [
+              "api/cases",
+              "api/complaints",
+              "api/tasks"
+            ]
+          },
+          {
+            "group": "Document & Search APIs",
+            "pages": [
+              "api/documents",
+              "api/search",
+              "api/notifications"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Plugin-based case management with Case Files, Complaints, and Tasks",
+    "Built-in business process and workflow engine (Activiti/Drools)",
+    "Document management with Alfresco ECM integration",
+    "Faceted search via Apache Solr",
+    "Role-based and data access control (RBAC + DAC)",
+    "LDAP/Active Directory authentication and sync",
+    "Email and calendar integration (SMTP, MS Exchange)",
+    "OCR and media transcription services",
+    "Spring Cloud Config Server for centralized configuration",
+    "FOIA (Freedom of Information Act) and Privacy application templates"
+  ],
+  "publicApiSurface": [
+    "POST /api/v1/plugin/casefile — Create or update a case file",
+    "GET /api/v1/plugin/casefile/{id} — Retrieve a case file by ID",
+    "GET /api/v1/plugin/casefile/number/{number} — Get case by number",
+    "POST /api/v1/plugin/complaint — Create a complaint",
+    "GET /api/v1/plugin/complaint/{id} — Get complaint by ID",
+    "POST /api/v1/plugin/task — Create an ad-hoc task",
+    "GET /api/v1/plugin/task/{id} — Get a task by ID",
+    "POST /api/v1/plugin/task/{id}/complete — Complete a task",
+    "GET /api/v1/plugin/search/faceted — Faceted search across objects",
+    "GET /api/v1/plugin/search/advanced — Advanced search",
+    "POST /api/v1/ecm/file — Upload a document",
+    "GET /api/v1/ecm/file/{id} — Download a document",
+    "GET /api/v1/ecm/folder/{id}/list — List folder contents",
+    "GET /api/v1/plugin/notification — List notifications for user",
+    "POST /api/v1/plugin/notification/email — Send email notification",
+    "GET /api/v1/users — List users",
+    "GET /api/v1/users/groups — List user groups",
+    "POST /api/v1/ldap/sync — Trigger LDAP sync"
+  ]
+}

@@ -1,0 +1,130 @@
+---
+title: "Case file management in ArkCase"
+description: "Create, queue, merge, and resolve case files in ArkCase. Learn how statuses, queues, participants, and billing invoices work in the case lifecycle."
+---
+
+The case file plugin (`acm-case-file-plugin`) is ArkCase's primary unit of work. A case file groups documents, tasks, participants, and billing records into a single trackable object persisted to the `acm_case_file` table. Every case file moves through a defined lifecycle of statuses and queues, and can be merged into or split from other case files as work evolves.
+
+## Case lifecycle
+
+Each case file carries a `status` field (column `cm_case_status`). The platform raises an audit event whenever a status changes — the `CaseFileEventUtility` calls `raiseEvent(saved, saved.getStatus(), ...)` immediately after creation, and again after any status transition driven by `ChangeCaseStatusApiController`.
+
+The `ChangeCaseStatusApiController` (`POST /api/latest/plugin/casefile/change/status/{mode}`) accepts a `ChangeCaseStatus` form body. When `changeCaseStatusFlow` is `true`, the case enters an approval workflow; when `false`, the status is applied directly and Solr is re-indexed after a short delay to ensure search results reflect the change.
+
+<AccordionGroup>
+  <Accordion title="Common status values">
+    The `status` field is a free-form string driven by your workflow configuration. The `SearchObjectByTypeAPIController` treats `COMPLETE`, `DELETE`, `CLOSED`, `CLOSE`, `INVALID`, and `INACTIVE` as terminal states and excludes them from active-only queries by default.
+  </Accordion>
+  <Accordion title="Queue management">
+    Case files are assigned to a queue (`cm_queue_id` foreign key to `AcmQueue`). Use `CaseFileEnqueueAPIController` (`GET /api/latest/plugin/casefile/enqueue/{caseId}`) to move a case to a new queue. The request requires two parameters:
+
+    - `nextQueue` — the name of the destination queue
+    - `nextQueueAction` — the action that caused the transition (used for Activiti variable binding via `CaseFilePipelineContext`)
+
+    To discover valid next queues for a given case, call `CaseFileNextPossibleQueuesAPIController` (`GET /api/latest/plugin/casefile/{caseId}/nextPossibleQueues`). The response lists queue names that are reachable from the current state.
+  </Accordion>
+</AccordionGroup>
+
+## Creating a case file
+
+Case files are saved through `SaveCaseFileAPIController`, which handles both JSON and multipart requests.
+
+```
+POST /api/latest/plugin/casefile
+Content-Type: application/json
+```
+
+The controller delegates to `SaveCaseService.saveCase(...)` and requires the `saveCase` permission on the case ID for updates (`#in.id == null or hasPermission(#in.id, 'CASE_FILE', 'saveCase')`). On creation the controller raises a `created` event followed immediately by a status event; on update it raises an `updated` event.
+
+<Note>
+  The `approvers` list is transient — it is never persisted to the database. Set it in the request body to pass approver usernames to the Activiti engine when starting a workflow. After the workflow starts, approvers are stored in Activiti.
+</Note>
+
+Key fields drawn from the `CaseFile` model (`acm_case_file` table):
+
+| Field | Column | Notes |
+|---|---|---|
+| `id` | `cm_case_id` | Auto-generated; null on creation |
+| `caseNumber` | `cm_case_number` | Assigned by the `caseNumberSequence` sequence |
+| `caseType` | `cm_case_type` | Free-form string; valid values from `GetCaseTypesAPIController` |
+| `title` | `cm_case_title` | Required; minimum length 1 |
+| `status` | `cm_case_status` | Initial value set by workflow or caller |
+| `priority` | `cm_case_priority` | Free-form string |
+| `details` | `cm_case_details` | LOB field |
+| `dueDate` | `cm_due_date` | Timestamp |
+| `participants` | — | `AcmParticipant` list; roles decorated by `@DecoratedAssignedObjectParticipants` |
+| `approvers` | — | Transient; sent to Activiti, not persisted |
+
+For multipart submissions (case file plus attached files in one request), use:
+
+```
+POST /api/latest/plugin/casefile
+Content-Type: multipart/form-data
+
+casefile=<JSON CaseFile>
+files[<category>]=<binary>
+```
+
+## Queue management
+
+`CaseFileEnqueueAPIController` wraps `EnqueueCaseFileService.enqueueCaseFile(...)` in a pipeline via `CaseFilePipelineContext`. After a successful enqueue, the controller re-fetches the updated case file from the database (to capture any changes made in the Activiti layer) and sets it on the response before returning.
+
+```
+GET /api/latest/plugin/casefile/enqueue/{caseId}?nextQueue=Intake&nextQueueAction=approve
+```
+
+The `GetQueuesAPIController` returns all configured queues. `GetNumberOfActiveCaseFilesByQueueAPIController` returns a count of active cases per queue, which is useful for building dashboards.
+
+## Merging and splitting
+
+ArkCase provides two controllers for combining or dividing case files.
+
+<Steps>
+  <Step title="Merge two case files">
+    `MergeCaseFilesAPIController` (`POST /api/latest/plugin/merge-casefiles`) accepts a `MergeCaseOptions` body with `sourceCaseFileId` and `targetCaseFileId`. The source is merged into the target; you cannot merge a case into itself. On success the merged `CaseFile` (the target) is returned.
+
+    ```json
+    {
+      "sourceCaseFileId": 1001,
+      "targetCaseFileId": 1002
+    }
+    ```
+  </Step>
+  <Step title="Split (copy) a case file">
+    `SplitCaseFilesAPIController` (`POST /api/latest/plugin/copyCaseFile`) accepts a `SplitCaseOptions` body. `caseFileId` must not be null. The service creates a new case file as a copy and returns it.
+
+    ```json
+    {
+      "caseFileId": 1001
+    }
+    ```
+  </Step>
+</Steps>
+
+## Case participants
+
+The `CaseFile` entity carries a list of `AcmParticipant` objects joined on `cm_object_id` / `cm_object_type`. Any API response decorated with `@DecoratedAssignedObjectParticipants` (for example `SaveCaseFileAPIController.createCaseFile` and `FindCaseByIdAPIController.findCaseById`) will have participant roles expanded before the response is serialized. This annotation is provided by the `acm-service-participants` module.
+
+Participant roles control access: ArkCase's `ArkPermissionEvaluator` uses them at runtime to evaluate expressions such as `hasPermission(#in.id, 'CASE_FILE', 'saveCase')`.
+
+## Billing
+
+`CaseFileBillingInvoiceEmailSenderAPIController` handles sending billing invoices for a case file by email. This controller lives at `/api/latest/plugin/casefile` and is part of the case file plugin's API surface.
+
+## Finding case files
+
+| Controller | Endpoint | Description |
+|---|---|---|
+| `FindCaseByIdAPIController` | `GET /api/latest/plugin/casefile/byId/{id}` | Fetch a single case by primary key; also loads `ChangeCaseStatus` |
+| `GetCaseByNumberAPIController` | Fetch by human-readable case number | |
+| `FindCasesByTitleAPIController` | Search by title | |
+| `ListCaseFilesByUserAPIController` | List cases for the authenticated user | |
+| `GetCasesByStatusAPIController` | Filter cases by status value | |
+| `GetCaseFileStatusSummaryAPIController` | Aggregate status counts | |
+| `QueryCaseFileChildrenTasksAPIController` | List tasks attached to a case | |
+
+<Tip>
+  For full-text and faceted search across case files, use the Solr-backed `FacetedSearchAPIController` with an `object_type_s:CASE_FILE` filter. See [Search and discovery](/features/search).
+</Tip>
+
+For the full REST API reference, see [Cases API](/api/cases).

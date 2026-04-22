@@ -1,0 +1,246 @@
+---
+title: "Pipeline handlers for save, update, and delete operations"
+description: "ArkCase's pipeline system lets you add pre- and post-processing logic to case file, task, and complaint save operations without modifying core code."
+---
+
+ArkCase uses a pipeline pattern to process entity save operations. Instead of placing all business logic inside a single service method, the framework breaks the operation into discrete, reusable handlers that run in a defined order before and after the database write. This makes it possible to add, remove, or reorder processing steps — such as sending notifications, creating ECM folders, or generating PDFs — without touching the core save logic.
+
+## How the pipeline works
+
+`PipelineManager<T, S>` (`com.armedia.acm.services.pipeline.PipelineManager`) is the central orchestrator. It holds two ordered lists of handlers: `preSaveHandlers` and `postSaveHandlers`. The preferred entry point is `executeOperation`, which runs all three stages in a single call and handles rollback if any stage fails:
+
+```java
+// acm-services/acm-service-pipeline/src/main/java/com/armedia/acm/services/pipeline/PipelineManager.java
+
+public T executeOperation(T entity, S pipelineContext, PipelineManagerOperation<T> operation)
+        throws PipelineProcessException
+{
+    executeOnPreSaveHandlers(entity, pipelineContext);
+    T result = null;
+    try
+    {
+        result = operation.execute();
+        executeOnPostSaveHandlers(result, pipelineContext);
+        return result;
+    }
+    catch (PipelineProcessException e)
+    {
+        // rollback pre-save handlers before rethrowing the exception
+        ListIterator<PipelineHandler<T, S>> it =
+                preSaveHandlers.listIterator(preSaveHandlers.size());
+        rollbackHandlers(result != null ? result : entity, pipelineContext, e, it,
+                PRE_SAVE_HANDLER_ROLLING_BACK, PRE_SAVE_HANDLER_ROLLBACK_FAILED);
+        throw e;
+    }
+}
+```
+
+The `PipelineManagerOperation<T>` functional interface is the actual DAO save call supplied by the service layer:
+
+```java
+public static interface PipelineManagerOperation<T>
+{
+    T execute() throws PipelineProcessException;
+}
+```
+
+<Note>
+Pre-save handlers, the DAO save, and post-save handlers are intended to run inside a single `@Transactional` method. This means changes made in post-save handlers are committed together with the entity save at the end of the transaction.
+</Note>
+
+If any handler throws `PipelineProcessException`, the pipeline stops, iterates the already-executed handlers in reverse order, and calls `rollback()` on each one. Exceptions thrown during rollback are added as suppressed exceptions to the original error.
+
+## AbstractPipelineContext
+
+Every pipeline execution carries a context object that threads through all handlers. `AbstractPipelineContext` (`com.armedia.acm.services.pipeline.AbstractPipelineContext`) provides a thread-safe `ConcurrentHashMap` for arbitrary key-value properties:
+
+```java
+// acm-services/acm-service-pipeline/src/main/java/com/armedia/acm/services/pipeline/AbstractPipelineContext.java
+
+public abstract class AbstractPipelineContext
+{
+    private Map<String, Object> properties = new ConcurrentHashMap<>();
+
+    /** Add or overwrite a property. Key and value must not be null. */
+    public void addProperty(String key, Object value) { properties.put(key, value); }
+
+    /** Return true if the key is present. */
+    public boolean hasProperty(String key) { return properties.containsKey(key); }
+
+    /** Return the value for the key, or null if absent. */
+    public Object getPropertyValue(String key) { return properties.get(key); }
+
+    /** Remove and return the value associated with the key. */
+    public Object removeProperty(String key) { return properties.remove(key); }
+}
+```
+
+Concrete pipelines subclass `AbstractPipelineContext` to add strongly-typed fields. The case-file pipeline uses `CaseFilePipelineContext`:
+
+```java
+// acm-plugins/acm-default-plugins/acm-case-file-plugin/src/main/java/
+//   com/armedia/acm/plugins/casefile/pipeline/CaseFilePipelineContext.java
+
+public class CaseFilePipelineContext extends AbstractPipelineContext
+{
+    private boolean newCase;
+    private Authentication authentication;
+    private String queueName;
+    private String enqueueName;
+    private String ipAddress;
+    private CaseFile caseFile;
+    private ChangeCaseStatus changeCaseStatus;
+    private SaveCaseServiceCaller caller;
+    // ... getters and setters
+}
+```
+
+## Implementing a pipeline handler
+
+All handlers implement `PipelineHandler<T, S extends AbstractPipelineContext>` from `com.armedia.acm.services.pipeline.handler`:
+
+```java
+// acm-services/acm-service-pipeline/src/main/java/com/armedia/acm/services/pipeline/handler/PipelineHandler.java
+
+public interface PipelineHandler<T, S extends AbstractPipelineContext>
+{
+    /**
+     * Execute handler actions.
+     *
+     * @param entity          currently processed entity
+     * @param pipelineContext pipeline context
+     * @throws PipelineProcessException on error
+     */
+    void execute(T entity, S pipelineContext) throws PipelineProcessException;
+
+    /**
+     * In case of error, try to revert all changes applied with execute().
+     *
+     * @param entity          currently processed entity
+     * @param pipelineContext pipeline context
+     * @throws PipelineProcessException on error
+     */
+    void rollback(T entity, S pipelineContext) throws PipelineProcessException;
+}
+```
+
+`CaseFileSetCreatorHandler` is a minimal real-world pre-save handler. It sets the `creator` field on a new case file so that participant-assignment business rules have access to the creator identity during subsequent processing:
+
+```java
+// acm-plugins/acm-default-plugins/acm-case-file-plugin/src/main/java/
+//   com/armedia/acm/plugins/casefile/pipeline/presave/CaseFileSetCreatorHandler.java
+
+public class CaseFileSetCreatorHandler
+        implements PipelineHandler<CaseFile, CaseFilePipelineContext>
+{
+    @Override
+    public void execute(CaseFile entity, CaseFilePipelineContext pipelineContext)
+            throws PipelineProcessException
+    {
+        if (pipelineContext.isNewCase())
+        {
+            entity.setCreator(pipelineContext.getAuthentication().getName());
+        }
+    }
+
+    @Override
+    public void rollback(CaseFile entity, CaseFilePipelineContext pipelineContext)
+            throws PipelineProcessException
+    {
+        // nothing to do here, there is no rollback action to be executed
+    }
+}
+```
+
+<Tip>
+If your handler has no meaningful rollback action, implement `rollback` as a no-op. The pipeline always calls `rollback` on previously executed handlers when any later handler fails, so the method must exist even if it does nothing.
+</Tip>
+
+## Registering a handler
+
+Handlers are plain Spring beans. Wire them into a `PipelineManager` bean using the `preSaveHandlers` and `postSaveHandlers` property lists:
+
+```xml
+<!-- Example: adding a custom pre-save handler to its own pipeline -->
+
+<bean id="myPipelineManager"
+      class="com.armedia.acm.services.pipeline.PipelineManager">
+    <property name="preSaveHandlers">
+        <list value-type="com.armedia.acm.services.pipeline.handler.PipelineHandler">
+            <ref bean="myPreSaveHandler"/>
+        </list>
+    </property>
+    <property name="postSaveHandlers">
+        <list value-type="com.armedia.acm.services.pipeline.handler.PipelineHandler">
+            <ref bean="myPostSaveHandler"/>
+        </list>
+    </property>
+</bean>
+
+<bean id="myPreSaveHandler"
+      class="com.example.myplugin.pipeline.presave.MyPreSaveHandler"/>
+
+<bean id="myPostSaveHandler"
+      class="com.example.myplugin.pipeline.postsave.MyPostSaveHandler"/>
+```
+
+## Case file pipeline
+
+`SaveCaseService` (`com.armedia.acm.plugins.casefile.service.SaveCaseService`) is the interface the REST layer calls to persist a case file. All three overloads are `@Transactional`:
+
+```java
+// acm-plugins/acm-default-plugins/acm-case-file-plugin/src/main/java/
+//   com/armedia/acm/plugins/casefile/service/SaveCaseService.java
+
+public interface SaveCaseService
+{
+    @Transactional
+    CaseFile saveCase(CaseFile in, Authentication auth, String ipAddress)
+            throws PipelineProcessException;
+
+    @Transactional
+    CaseFile saveCase(CaseFile casefile, List<MultipartFile> files,
+                      Authentication authentication, String ipAddress)
+            throws AcmUserActionFailedException, AcmCreateObjectFailedException,
+                   AcmUpdateObjectFailedException, AcmObjectNotFoundException,
+                   PipelineProcessException, IOException;
+
+    @Transactional
+    CaseFile saveCase(CaseFile casefile, Map<String, List<MultipartFile>> filesMap,
+                      Authentication authentication, String ipAddress)
+            throws AcmUserActionFailedException, AcmCreateObjectFailedException,
+                   AcmUpdateObjectFailedException, AcmObjectNotFoundException,
+                   PipelineProcessException, IOException;
+}
+```
+
+The implementation (`SaveCaseServiceImpl`) delegates to `caseFilePipelineManager`. The case file pipeline is configured in `spring-library-case-file-save.xml` with one pre-save handler and eight post-save handlers:
+
+```xml
+<!-- acm-plugins/acm-default-plugins/acm-case-file-plugin/
+     src/main/resources/spring/spring-library-case-file-save.xml -->
+
+<bean id="caseFilePipelineManager"
+      class="com.armedia.acm.services.pipeline.PipelineManager">
+    <property name="preSaveHandlers">
+        <list value-type="com.armedia.acm.services.pipeline.handler.PipelineHandler">
+            <ref bean="caseFileSetCreatorHandler"/>
+        </list>
+    </property>
+    <property name="postSaveHandlers">
+        <list value-type="com.armedia.acm.services.pipeline.handler.PipelineHandler">
+            <ref bean="caseFileDueDateHandler"/>
+            <ref bean="caseFileRulesHandler"/>
+            <ref bean="caseFileContainerHandler"/>
+            <ref bean="caseFileEcmFolderHandler"/>
+            <ref bean="caseFileOutlookHandler"/>
+            <ref bean="caseFileFolderStructureHandler"/>
+            <ref bean="caseFileUploadAttachmentsHandler"/>
+            <ref bean="caseFileStartBusinessProcessIfNeededHandler"/>
+            <ref bean="casefileDocumentHandler"/>
+        </list>
+    </property>
+</bean>
+```
+
+The `changeCaseFileStatusPipelineManager` in `spring-library-case-file.xml` follows the same pattern for case-file status transitions, with `checkChangeCaseFileState` as the pre-save handler and `pdfChangeCaseFileStateDocumentGeneratorHandler`, `changeCaseFileStateHandler`, and `createTaskChangeCaseFileHandler` as post-save handlers.

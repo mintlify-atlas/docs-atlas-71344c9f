@@ -1,0 +1,121 @@
+---
+title: "Notifications and email in ArkCase"
+description: "ArkCase sends user notifications and emails for case updates, task assignments, and system events. Learn how to manage, subscribe, and send notifications."
+---
+
+ArkCase delivers notifications to users through two channels: in-app popup notifications that appear while the user is logged in, and outbound email messages sent for events such as task assignments, case updates, and @mentions in comments. Both channels share the same underlying `Notification` JPA entity and `NotificationDao`, but are dispatched through different controller paths. Subscriptions let users opt in to receive updates whenever a specific object changes.
+
+## In-app notifications
+
+In-app notifications are stored in the database and queried through Solr. Three controllers in `acm-service-notification` handle the full lifecycle:
+
+### GetUnreadPopupNotificationsForUserAPIController
+
+```java
+// GET /api/v1/plugin/notification/{user}/popup
+// Returns unread popup notifications for the given user and marks them as read.
+```
+
+This controller runs a Solr query against the `ADVANCED_SEARCH` core:
+
+```
+object_type_s:NOTIFICATION AND type_lcs:popup AND -state_lcs:READ AND owner_lcs:{user}
+```
+
+After retrieving the results it iterates over each returned document, loads the corresponding `Notification` entity, and sets its state to `READ` before returning. Pagination is supported through `start` and `n` query parameters (defaulting to offset 0 and page size 10).
+
+### ListAllNotificationsAPIController
+
+```java
+// GET /api/v1/plugin/notification/{user}
+// Returns all notifications for the given user, regardless of read state.
+public List<Notification> findAllNotificationsInParentObject(@PathVariable("user") String user)
+```
+
+This endpoint delegates to `NotificationDao.listNotifications(user)` and returns the full notification list for display in the notification inbox.
+
+### DeleteNotificationByIdAPIController
+
+```java
+// DELETE /api/v1/plugin/notification/{notificationId}
+// Deletes a single notification by its primary key.
+public String deleteNotificationById(@PathVariable("notificationId") Long id)
+```
+
+On success the response body is a JSON object: `{"deletedNotificationId": <id>}`.
+
+### SaveNotificationAPIController
+
+`SaveNotificationAPIController` (`/api/v1/plugin/notification`) handles two additional operations:
+
+- `POST /api/v1/plugin/notification` — persists a `Notification` object directly and fires an `ApplicationNotificationEvent` for audit logging.
+- `POST /api/v1/plugin/notification/mentions` — sends a plain email for an `@mention`. The controller reads the `AcmUser` from the HTTP session and passes the `EmailMentionsDTO` to `AcmEmailMentionsService.sendMentionsEmail()`.
+- `POST /api/v1/plugin/notification/manualEmail` — builds a `Notification` using the builder pattern and saves it, which causes the notification service to dispatch it as an email.
+
+## Email notifications
+
+Outbound email is dispatched through a `NotificationSenderFactory` that selects the appropriate `NotificationSender` implementation at runtime (typically SMTP). Three controllers cover the main email sending scenarios:
+
+<AccordionGroup>
+  <Accordion title="SendEmailWithAttachmentsAPIController">
+    **Endpoint:** `POST /api/v1/service/notification/email/withattachments`
+
+    Accepts an `EmailWithAttachmentsDTO` request body containing recipients, subject, body text, and a list of ECM file IDs to attach. Delegates to `NotificationSender.sendEmailWithAttachments()`.
+
+    ```java
+    @RequestMapping(value = "/withattachments", method = RequestMethod.POST)
+    public EmailWithAttachmentsDTO createEmailWithAttachments(
+        @RequestBody EmailWithAttachmentsDTO in,
+        Authentication authentication,
+        HttpSession session)
+    ```
+  </Accordion>
+  <Accordion title="SendEmailWithAttachmentsAndLinksAPIController">
+    **Endpoint:** `POST /api/v1/service/notification/email/withattachmentsandlinks`
+
+    Accepts an `EmailWithAttachmentsAndLinksDTO` that combines file attachments with deep links back into ArkCase (for example, a link to the case file record). Delegates to `NotificationSender.sendEmailWithAttachmentsAndLinks()`.
+  </Accordion>
+  <Accordion title="SendEmailWithEmbeddedLinksAPIController">
+    **Endpoint:** `POST /api/v1/service/notification/email/withembeddedlinks`
+
+    Accepts an `EmailWithEmbeddedLinksDTO` where links are embedded directly in the email body rather than listed separately. Returns a `List<EmailWithEmbeddedLinksResultDTO>` with per-recipient delivery status.
+
+    ```java
+    @RequestMapping(value = "/withembeddedlinks", method = RequestMethod.POST)
+    public List<EmailWithEmbeddedLinksResultDTO> createEmailWithEmbeddedLinks(
+        @RequestBody EmailWithEmbeddedLinksDTO in,
+        Authentication authentication,
+        HttpSession session)
+    ```
+  </Accordion>
+</AccordionGroup>
+
+All three controllers read the `AcmUser` from the HTTP session (`session.getAttribute("acm_user")`) and pass it to the sender so that the "from" address and audit trail are correct.
+
+## Subscriptions
+
+The `acm-service-subscription` module lets users subscribe to any ArkCase object. A subscription is stored as an `AcmSubscription` row in the `acm_subscription` table:
+
+| Column | Description |
+|--------|-------------|
+| `cm_user_id` | The user who subscribed |
+| `cm_object_id` | The ID of the watched object |
+| `cm_object_type` | The type of the watched object (e.g. `CASE_FILE`) |
+| `cm_object_name` | The object's display name |
+| `cm_object_title` | The object's title |
+
+When a subscribed object changes, `SubscriptionEventBatchInsertService` records `AcmSubscriptionEvent` rows for each affected subscriber. These events are indexed in Solr via `SubscriptionEventToSolrTransformer` and `SubscriptionToSolrTransformer`. A scheduled job (`SubscriptionEventJobDescriptor`) processes the event batch and dispatches notifications.
+
+`SubscriptionService` (implemented by `SubscriptionServiceImpl`) provides the programmatic API for creating and deleting subscriptions, while `SubscriptionUiController` serves the subscription management page.
+
+## Notification templates
+
+Correspondence and notification templates are managed by `acm-service-template-configuration`. Templates define the subject line and body of outbound emails using a templating engine. They are stored in the `.arkcase` configuration folder and served by the config server, which means template changes can be deployed without restarting ArkCase.
+
+Templates are selected by the `modelReferenceName` field on a notification. `NotificationService.setNotificationTitleForManualNotification()` maps a model reference name to a human-readable title string used as the notification subject.
+
+## Configuration
+
+<Card title="Email integration" icon="envelope" href="/integrations/email">
+  Configure the SMTP connection, sender address, and authentication credentials that ArkCase uses to dispatch outbound email notifications.
+</Card>

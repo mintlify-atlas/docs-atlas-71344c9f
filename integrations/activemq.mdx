@@ -1,0 +1,126 @@
+---
+title: "Apache ActiveMQ message broker integration"
+description: "ArkCase uses Apache ActiveMQ for async messaging between services. Learn how the message broker is configured and how Camel routes handle events."
+---
+
+Apache ActiveMQ is a required runtime dependency for ArkCase. It serves as the central message bus that decouples services from one another, carries file-operation commands between the ECM layer and Alfresco, and delivers real-time notifications to browser clients over WebSockets. ArkCase will not start if it cannot connect to a running ActiveMQ broker.
+
+## Message broker
+
+ArkCase pins ActiveMQ at version **5.13.2** (`activemq.version=5.13.2` in the root `pom.xml`). The `acm-activemq-configuration` module owns all Spring wiring for the broker connection.
+
+The `ActiveMqConfig` bean reads its settings from the `arkcase-activemq` configuration file:
+
+```java
+// acm-tool-integrations/acm-activemq-configuration/src/main/java/com/armedia/acm/tools/activemq/model/ActiveMqConfig.java
+@Value("${ark.activemq.transportConnectorURI}")
+private String transportConnectorURI;
+
+@Value("${ark.activemq.maxConnections}")
+private String maxConnections;
+
+@Value("${ark.activemq.username}")
+private String username;
+
+@Value("${ark.activemq.password}")
+private String password;
+```
+
+The Spring XML wires these values into an `ActiveMQConnectionFactory` pooled with `PooledConnectionFactory`:
+
+```xml
+<!-- acm-tool-integrations/acm-activemq-configuration/src/main/resources/spring/spring-library-activemq.xml -->
+<bean id="amqConnectionFactory" class="org.apache.activemq.ActiveMQConnectionFactory">
+    <property name="brokerURL" value="#{activeMqConfig.getTransportConnectorURI()}"/>
+    <property name="trustedPackages" value="#{activeMqConfig.mergeTrustedPackages()}"/>
+    <property name="userName" value="#{activeMqConfig.getUsername()}"/>
+    <property name="password" value="#{activeMqConfig.getPassword()}"/>
+</bean>
+
+<bean id="jmsConnectionFactory" class="org.apache.activemq.pool.PooledConnectionFactory"
+      destroy-method="stop">
+    <property name="connectionFactory" ref="amqConnectionFactory"/>
+    <property name="maxConnections" value="#{activeMqConfig.getMaxConnections()}"/>
+</bean>
+```
+
+Two `DefaultJmsListenerContainerFactory` beans are registered: `jmsListenerContainerFactory` for point-to-point queues (concurrency `3-10`, transacted session) and `jmsTopicListenerContainerFactory` for pub/sub topics.
+
+<Note>
+If you see log messages such as `"This class is not trusted to be serialized as ObjectMessage payload"`, add the relevant Java packages to the `ark.activemq.trustedPackages` property in your `arkcase-activemq` configuration.
+</Note>
+
+## Apache Camel
+
+The `acm-camel-context-manager` module uses Apache Camel to route all CMIS document operations (upload, download, copy, move, rename, delete) through ActiveMQ queues. `CamelContextManager` builds a `DefaultCamelContext` at application startup by scanning the `com.armedia.acm.camelcontext.flow.route` and `com.armedia.acm.camelcontext.flow.queue` packages via reflection:
+
+```java
+// acm-tool-integrations/acm-camel-context-manager/src/main/java/com/armedia/acm/camelcontext/context/CamelContextManager.java:199-216
+Reflections routesReflections = new Reflections(routesPackage);
+Set<Class<? extends ArkCaseAbstractRoute>> routes =
+    routesReflections.getSubTypesOf(ArkCaseAbstractRoute.class);
+
+for (ArkCaseCMISConfig repositoryConfig : repositoryConfigs.values()) {
+    for (Class route : routes) {
+        ((ArkCaseAbstractRoute) routeInstance).setRepositoryId(repositoryConfig.getId());
+        camelContext.addRoutes((RoutesBuilder) routeInstance);
+    }
+}
+```
+
+Each named route (e.g. `CreateDocumentRoute`, `UpdateDocumentRoute`, `MoveDocumentRoute`) has a corresponding queue class (e.g. `CreateDocumentQueue`) that holds a `ProducerTemplate` used to send messages. The `CamelContextManager.send()` method resolves the correct queue by repository ID and dispatches the operation:
+
+```java
+// CamelContextManager.java:246-265
+public Object send(ArkCaseCMISActions action, Map<String, Object> props)
+        throws ArkCaseFileRepositoryException {
+    ArkCaseCMISConfig config = repositoryConfigs.get(cmisRepositoryId);
+    props.put(ArkCaseCMISConstants.CMIS_API_URL, config.getBaseUrl());
+    ArkCaseCMISQueue queue = getQueues().get(cmisRepositoryId + action.getQueueName());
+    return queue.send(props);
+}
+```
+
+## Message broker service
+
+The `acm-service-message-broker` module (`ACM Service: JMS Message Broker`) provides the generic `AcmObjectBrokerClient<E>`, a `DefaultMessageListenerContainer` subclass that wraps Spring JMS with a typed send/receive abstraction:
+
+```java
+// acm-services/acm-service-message-broker/src/main/java/com/armedia/broker/AcmObjectBrokerClient.java:74-82
+public AcmObjectBrokerClient(ConnectionFactory connectionFactory,
+        String outboundQueue, String inboundQueue) {
+    this.outboundQueue = outboundQueue != null ? getQueue(outboundQueue) : null;
+    this.inboundQueue  = inboundQueue != null  ? getQueue(inboundQueue)  : null;
+    setConnectionFactory(connectionFactory);
+    setMessageListener(new AcmObjectBrokerClientListener<E>(this));
+    init();
+}
+```
+
+Services that need to publish or consume domain objects (e.g. `PortalFOIARequest`) extend `AcmObjectBrokerClient` and inject the concrete entity type via Spring configuration. Messages are serialized to JSON using `AcmMarshaller` before being placed on the queue as `TextMessage` payloads.
+
+## WebSockets
+
+The `acm-websockets` module bridges ActiveMQ topics to browser clients using Spring's STOMP-over-WebSocket support. `MessageReceiver` handles inbound STOMP frames:
+
+```java
+// acm-tool-integrations/acm-websockets/src/main/java/com/armedia/acm/websockets/MessageReceiver.java
+@Controller
+public class MessageReceiver {
+    @MessageMapping("/print-message")
+    public void messagePrinter(Message<Object> message) throws Exception {
+        StompHeaderAccessor headerAccessor = StompHeaderAccessor.wrap(message);
+        // ...
+    }
+}
+```
+
+Server-side events published to ActiveMQ topics are forwarded through the STOMP relay and pushed to subscribed browser sessions, enabling real-time UI updates without polling.
+
+## Dev VM admin console
+
+In the ArkCase Community Edition Vagrant VM, the ActiveMQ web admin console is typically reachable on port **8161** of the host running ActiveMQ. Use it to inspect queues, browse messages, and monitor consumer counts during development.
+
+<Warning>
+ActiveMQ is a hard runtime requirement. If the broker is unavailable when ArkCase starts, the Spring context will fail to initialize and the application will not start. Ensure the broker is running before deploying ArkCase.
+</Warning>

@@ -1,0 +1,57 @@
+---
+title: "ArkCase: Case Management for Government & Enterprise"
+description: "ArkCase is an open source case management platform built on Spring, Activiti, and Alfresco. Learn what it is, who it's for, and how it's organized."
+---
+
+ArkCase is an open source case management and IT modernization platform built by Armedia. After supporting numerous case management and IT modernization initiatives, the team at Armedia developed a framework to accelerate these initiatives and reduce implementation cost — that framework matured into ArkCase. It is written in Java, built on Spring MVC and Spring Security, ships with an Angular-based web UI, and is licensed under the GNU Lesser General Public License v3.0 (LGPL-3.0).
+
+## What is ArkCase?
+
+ArkCase is a full-stack platform. The backend exposes a REST API implemented with Spring MVC controllers, secured by Spring Security, and persisted through JPA (EclipseLink). The frontend is an Angular single-page application served from the `acm-user-interface/ark-angular-starter` module. Business process automation runs on Activiti 5, document storage and retrieval on Alfresco Content Services via CMIS, and full-text search on Apache Solr.
+
+The platform is structured as a Maven multi-module project. Functionality is delivered through a plugin system: each plugin is an `AcmPlugin` Spring bean that declares its name, its supported object types, and the privilege required to call each of its REST endpoints. A central `AcmPluginManager` discovers all registered plugins at startup by scanning the Spring `ApplicationContext` for `AcmPlugin` beans.
+
+Configuration is externalized through a Spring Cloud Config Server (the `acm-config-server` companion process). This lets operators manage environment-specific settings — LDAP, TLS keystores, database credentials — outside the WAR, without rebuilding the application.
+
+## Who is it for?
+
+ArkCase targets two main audiences:
+
+- **Government agencies** that need to manage Freedom of Information Act (FOIA) requests, privacy requests, complaints, and investigations in a structured, auditable way. The platform ships with pre-built vertical applications (`acm-foia` and `acm-privacy`) for exactly these use cases.
+- **Enterprise IT modernization teams** that want a proven, extensible foundation — backed by standard Java/Spring tooling — rather than building case management infrastructure from scratch.
+
+## Key capabilities
+
+ArkCase provides end-to-end lifecycle management for cases, tasks, and documents. The four primary capability areas are:
+
+<CardGroup cols={2}>
+  <Card title="Case management" icon="folder-open" href="/features/case-management">
+    Create, track, and resolve case files with configurable queues, participants, and status workflows.
+  </Card>
+  <Card title="Task management" icon="list-check" href="/features/task-management">
+    Assign ad-hoc and process-driven tasks backed by Activiti BPMN 2.0 workflows.
+  </Card>
+  <Card title="Document management" icon="file-lines" href="/features/document-management">
+    Upload, version, and organize documents through the Alfresco ECM integration.
+  </Card>
+  <Card title="Search" icon="magnifying-glass" href="/features/search">
+    Full-text and faceted search across all case objects, powered by Apache Solr.
+  </Card>
+</CardGroup>
+
+## Standard applications
+
+ArkCase ships two production-ready vertical applications inside `acm-standard-applications`:
+
+- **`acm-foia`** — A complete Freedom of Information Act request management application, including intake, routing, response, and reporting.
+- **`acm-privacy`** — A privacy request management application built on the same plugin foundation as `acm-foia`.
+
+Both applications package the core ArkCase modules together with their own configuration, workflows, and UI customizations into a deployable WAR.
+
+## Licensing
+
+ArkCase is released under the [GNU Lesser General Public License v3.0](https://www.gnu.org/licenses/lgpl-3.0.en.html). You can use, modify, and distribute it under those terms at no cost. Commercial licenses and support are available from [Armedia](https://www.armedia.com).
+
+<Note>
+  If a paid ArkCase license was purchased, the terms of that paid license agreement prevail over the open source license terms.
+</Note>

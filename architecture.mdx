@@ -1,0 +1,124 @@
+---
+title: "ArkCase architecture overview"
+description: "Explore how ArkCase is structured: its Maven modules, Spring backend, Angular frontend, plugin system, and third-party service dependencies."
+---
+
+ArkCase is a Maven multi-module project organized around a plugin architecture. The root artifact (`com.armedia:acm`, version `2021.03`) coordinates a set of sub-modules that together produce a single deployable WAR. Configuration is externalized to a companion Spring Cloud Config Server so that environment-specific settings — database credentials, TLS certificates, LDAP endpoints — live outside the WAR and can be updated without a rebuild.
+
+## Module layout
+
+The repository root contains the following top-level Maven modules:
+
+| Module | Purpose |
+| --- | --- |
+| `acm-core-api` | Core interfaces and base classes shared across all modules: `AcmObject`, `AcmStatefulEntity`, `AcmEvent`, `AcmApplication`, pipeline exception types, and common utility interfaces. |
+| `acm-plugins` | Contains two sub-groups: `acm-default-plugins` (built-in plugins shipped with every ArkCase deployment) and `acm-extra-plugins` (optional integrations such as Alfresco RMA, MS Outlook, OnlyOffice, and WOPI). |
+| `acm-services` | Core service implementations: ECM, Search, Audit, Notification, Users, Pipeline, Plugin Manager, Workflow, and approximately 55 other services. |
+| `acm-tool-integrations` | Low-level integration adapters for ActiveMQ, Activiti, Camel, Hazelcast, Quartz, Drools, WebSockets, encryption, OCR, media engine, and more. |
+| `acm-forms` | Frevvo-based form definitions for case files, complaints, time, cost, and other entity types (e.g., `acm-form-case-file`, `acm-form-time`, `acm-form-report-of-investigation`). |
+| `acm-standard-applications` | Pre-built vertical applications: `acm-foia` (FOIA request management), `acm-privacy` (privacy request management), and `arkcase` (the base application WAR). |
+| `acm-user-interface` | The Angular-based single-page application, housed in the `ark-angular-starter` sub-directory. |
+| `acm-web` | Web layer configuration wired into the deployable WAR. |
+
+### Default plugins
+
+`acm-default-plugins` ships the following plugin modules, all of which are active in a standard deployment:
+
+`acm-case-file-plugin`, `acm-complaint-plugin`, `acm-task-plugin`, `acm-admin-plugin`, `acm-dashboard-plugin`, `acm-audit-plugin`, `acm-report-plugin`, `acm-person-plugin`, `acm-business-process-plugin`, `acm-billing-plugin`, `acm-document-repository-plugin`, `acm-object-association-plugin`, `acm-object-lock-plugin`, `acm-analytics-plugin`, `acm-profile-plugin`, `acm-consultation-plugin`, and others.
+
+### Extra plugins
+
+`acm-extra-plugins` provides optional modules: `acm-alfresco-rma-integration`, `acm-ms-outlook-plugin`, `acm-onlyoffice-plugin`, `acm-wopi-plugin`, and `acm-personnel-security-plugin`.
+
+## Backend
+
+The backend is a Spring MVC application. REST controllers map HTTP verbs and URL patterns to service methods. Spring Security enforces authentication and authorization; the `acm-service-functional-access-control` and `acm-service-data-access-control` modules layer functional-level and data-level permission checking on top of the base Spring Security rules.
+
+Persistence uses JPA with EclipseLink (`eclipselink-jpa` version `2.6.0`) as the JPA provider, targeting either MySQL (`mysql` version `8.0.16`) or MariaDB (`mariadb-jdbc` version `2.2.6`). Schema migrations are managed with Liquibase (`3.1.1`).
+
+The pipeline mechanism (`acm-service-pipeline`) wraps every save or update operation in an ordered chain of `PipelineHandler` instances. The `PipelineHandler` interface requires implementing two methods:
+
+```java
+// acm-services/acm-service-pipeline/src/main/java/com/armedia/acm/services/pipeline/handler/PipelineHandler.java
+public interface PipelineHandler<T, S extends AbstractPipelineContext>
+{
+    void execute(T entity, S pipelineContext) throws PipelineProcessException;
+    void rollback(T entity, S pipelineContext) throws PipelineProcessException;
+}
+```
+
+The `PipelineManager` holds separate lists of pre-save and post-save handlers. When a save operation runs, it calls `executeOnPreSaveHandlers`, then the DAO save, then `executeOnPostSaveHandlers`. If any handler fails, the pipeline iterates backwards through already-executed handlers calling `rollback` on each.
+
+## Frontend
+
+The Angular-based UI lives in `acm-user-interface/ark-angular-starter`. It communicates with the backend exclusively through the REST API, authenticating via the same Spring Security session mechanism used by all API clients. The UI build is driven by Node.js and Yarn and is included in the Maven build via the `frontend-maven-plugin`.
+
+## Plugin system
+
+Every plugin registers itself as a Spring bean of type `AcmPlugin`. At application startup, `AcmPluginManager` implements `ApplicationContextAware` and scans the `ApplicationContext` for all `AcmPlugin` beans:
+
+```java
+// acm-services/acm-service-plugin-manager/src/main/java/com/armedia/acm/pluginmanager/service/AcmPluginManager.java
+public void setApplicationContext(ApplicationContext applicationContext) throws BeansException
+{
+    Map<String, AcmPlugin> plugins = applicationContext.getBeansOfType(AcmPlugin.class);
+    plugins.forEach((key, value) -> registerPlugin(value));
+}
+```
+
+Each `AcmPlugin` carries three key pieces of metadata:
+
+- **`pluginName`** — a unique internal identifier for the plugin
+- **`privileges`** (`List<AcmPluginPrivilege>`) — the role-based privileges this plugin exposes
+- **`urlPrivileges`** (`List<AcmPluginUrlPrivilege>`) — the privilege required to invoke each URL exported by the plugin
+
+URL-level access control is enforced by a Spring MVC interceptor. When a request arrives at a `/plugin` URL, the interceptor walks the registered `AcmPluginUrlPrivilege` list, matching the incoming URL (including path variable placeholders such as `{id}`) and HTTP method against each entry. If no matching privilege entry is found, the request is rejected.
+
+Plugin configuration properties are backed by Spring Cloud Config Server and consumed via `AcmPluginConfigBean` POJOs that are injected as regular Spring beans.
+
+## Service layer
+
+`acm-services` contains approximately 55 service modules. The most significant ones are:
+
+| Service module | Responsibility |
+| --- | --- |
+| `acm-service-ecm` | Integration with Alfresco Content Services for document upload, versioning, and folder management via CMIS |
+| `acm-service-search` | Apache Solr integration for full-text and faceted search across all case objects |
+| `acm-service-audit` | Event-driven audit trail for all object state changes |
+| `acm-service-notification` | Email and in-app notification dispatch |
+| `acm-service-users` | User and group management, LDAP synchronization |
+| `acm-service-pipeline` | Pre-save and post-save handler pipeline infrastructure |
+| `acm-service-plugin-manager` | Plugin discovery and URL privilege enforcement |
+| `acm-service-config` | Spring Cloud Config client integration |
+| `acm-service-data-access-control` | Row-level data access policies |
+| `acm-service-functional-access-control` | Function-level privilege checks |
+| `acm-service-login` | Authentication, session management, token handling |
+| `acm-service-email` / `acm-service-email-smtp` | Email sending infrastructure |
+| `acm-service-calendar-integration-exchange` | Microsoft Exchange calendar integration |
+| `acm-service-ms-outlook-integration` | Microsoft Outlook item synchronization |
+
+## Third-party integrations
+
+ArkCase depends on the following external services at runtime:
+
+| Service | Role |
+| --- | --- |
+| **Apache Solr** | Full-text search index |
+| **Apache ActiveMQ** (`5.13.2`) | Asynchronous message broker for internal events |
+| **MySQL / MariaDB** | Primary relational database |
+| **Alfresco Content Services** | Document repository (accessed via CMIS and the `alfresco-opencmis-extension`) |
+| **Pentaho** | Business intelligence and reporting |
+| **Microsoft Exchange** | Email and calendar integration |
+| **Activiti** (`5.15.1`) | BPMN 2.0 workflow and business process engine |
+
+In a development setup, all services except Activiti (which is embedded) run inside the Vagrant VM provided by the `arkcase-ce` repository.
+
+## Deployment
+
+ArkCase is packaged as a single WAR file produced by the `acm-standard-applications/arkcase` Maven module (or by `acm-foia` / `acm-privacy` for the vertical applications). The WAR is deployed to Apache Tomcat 9 running with the APR native connector for TLS support.
+
+All environment-specific configuration is externalized. At startup, ArkCase reads its configuration from a Spring Cloud Config Server (the `acm-config-server` companion process, running on port 9999 by default). The path to the config server is passed to Tomcat via the `acm.configurationserver.propertyfile` JVM system property pointing to `~/.arkcase/acm/conf.yml`.
+
+<Note>
+  The Vagrant VM (`arkcase-ce`) is the recommended way to run all backing services during development. Refer to the [quick start guide](/quickstart) for step-by-step instructions on bringing the VM up and deploying the WAR.
+</Note>

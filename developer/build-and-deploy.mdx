@@ -1,0 +1,182 @@
+---
+title: "Building and deploying ArkCase"
+description: "Build ArkCase with Maven, deploy the WAR to Tomcat 9, run tests with or without integration tests, and configure IntelliJ or Eclipse for local development."
+---
+
+ArkCase is a standard Maven multi-module project. Building it produces a single WAR file that deploys to Tomcat 9. The project uses GitLab CI for continuous integration and Nexus for artifact storage. This page covers the build commands, WAR deployment, CI pipeline, code-style enforcement, and IDE setup for local development.
+
+## Prerequisites
+
+Before building, install the following:
+
+- Java 8 (AdoptOpenJDK is recommended; ArkCase is not tested on Java 9, 10, or 11)
+- Maven 3.5 or later
+- Node.js (Node 8 or above on Windows/Linux; Node 6 on macOS — Node 8 and 11 do not work on macOS)
+- npm (bundled with Node.js) and Yarn
+- Git
+- Tomcat 9
+- VirtualBox and Vagrant (for the services VM — Solr, ActiveMQ, MySQL, Alfresco, Pentaho)
+
+The Vagrant VM is built from the `arkcase-ce` repository and requires at least 16 GB of RAM and 50 GB of disk space.
+
+## Build commands
+
+The primary build command skips integration tests and is what most developers run during day-to-day work:
+
+```bash
+mvn -DskipITs clean install
+```
+
+To include integration tests, omit the flag:
+
+```bash
+mvn clean install
+```
+
+The GitLab CI build job (`build_backend_develop`) also passes `-T 4` for parallel module compilation and `-B` for non-interactive (batch) mode when deploying to Nexus:
+
+```bash
+mvn -DskipITs -T 4 -B deploy \
+    "-DaltDeploymentRepository=arkcase.snapshot::default::${NEXUS_URL}/repository/arkcase.snapshot/"
+```
+
+The Maven Opts used in CI set generous heap and metaspace limits to handle the size of the build:
+
+```bash
+export MAVEN_OPTS="-Xmx2048M -Xss256M -XX:MetaspaceSize=2048M -XX:+CMSClassUnloadingEnabled"
+```
+
+## Build output
+
+A successful build produces the deployable WAR at:
+
+```
+acm-standard-applications/arkcase/target/arkcase-<version>.war
+```
+
+The current Maven version (from `pom.xml`) is **2021.03**:
+
+```xml
+<!-- pom.xml, line 7 -->
+<groupId>com.armedia</groupId>
+<artifactId>acm</artifactId>
+<version>2021.03</version>
+<packaging>pom</packaging>
+<name>ArkCase Case Management System</name>
+```
+
+So the WAR produced on the `2021.03` release is `arkcase-2021.03.war`.
+
+## Running integration tests
+
+Integration tests are excluded by default with `-DskipITs`. Run them by omitting that flag:
+
+```bash
+mvn clean install
+```
+
+Integration tests require the full set of backing services (Solr, MySQL, Alfresco, ActiveMQ) to be reachable. Point the build at a running Vagrant VM or equivalent environment before running them.
+
+## Deploying to Tomcat
+
+<Steps>
+  <Step title="Build the WAR">
+    Run `mvn -DskipITs clean install` from the repository root. Wait for the `BUILD SUCCESS` message.
+  </Step>
+  <Step title="Configure Tomcat">
+    Edit `$TOMCAT_HOME/conf/server.xml` to add the TLS connector on port 8843 with the ArkCase certificate files (located in `~/.arkcase/acm/private/`). Enable the APR lifecycle listener with `useAprConnector="true"`.
+  </Step>
+  <Step title="Create setenv.sh">
+    Create `$TOMCAT_HOME/bin/setenv.sh` and set `JAVA_OPTS` to include the keystore/truststore paths, timezone, Spring profile (`ldap`), and the path to the ArkCase config server properties file (`acm.configurationserver.propertyfile`).
+  </Step>
+  <Step title="Copy the WAR">
+    Copy the built WAR to `$TOMCAT_HOME` and rename it to `arkcase.war`:
+
+    ```bash
+    cp acm-standard-applications/arkcase/target/arkcase-2021.03.war \
+       $TOMCAT_HOME/webapps/arkcase.war
+    ```
+  </Step>
+  <Step title="Start Tomcat">
+    ```bash
+    $TOMCAT_HOME/bin/startup.sh
+    ```
+
+    The first startup takes 5–10 minutes. Watch `$TOMCAT_HOME/logs/catalina.out` for progress. Once started, the application is available at `https://arkcase-ce.local/arkcase`.
+  </Step>
+</Steps>
+
+<Note>
+ArkCase also requires a Spring Cloud Config Server process to be running before Tomcat starts. Download the most recent `config-server.jar` from the `acm-config-server` releases page and start it with `java -jar config-server-0.0.1.jar`. It listens on port 9999 by default.
+</Note>
+
+## CI/CD
+
+The GitLab CI configuration is split across two files:
+
+| File | Purpose |
+|------|---------|
+| `.gitlab-ci.yml` | Main pipeline: build, deploy to Nexus, trigger environment deployments, security scans |
+| `.gitlab-ci-release.yml` | Release pipeline: tags, versioned artifacts |
+
+The main pipeline defines the following stages in order:
+
+```yaml
+stages:
+  - build
+  - trigger
+  - restart
+  - release
+  - deploy
+  - start_security_scan
+  - security_scan_results
+```
+
+The `build_backend_develop` job runs on every push to the `develop` branch and deploys the snapshot WAR directly to Nexus as well as copying it to an SFTP server:
+
+```yaml
+# .gitlab-ci.yml (excerpt)
+
+build_backend_develop:
+  extends: .build_backend_snapshot
+  only:
+    - develop
+```
+
+Deployment to environments (Dev Core, Dev FOIA, Dev Privacy, test environments) is triggered through Ansible Tower via HTTP API calls in the `deploy` stage. Environment-specific jobs pass `job_tags` such as `"upgrade,foia"` to select the right playbook roles.
+
+Security scanning uses Veracode for static analysis and SourceClear for software composition analysis, both triggered by CI variables (`$START_SECURITY_SCAN`, `$SECURITY_SCAN_RESULTS`).
+
+## Checkstyle
+
+Code style is enforced by the Maven Checkstyle plugin using the rules defined in `acm-checkstyle-checks.xml` at the repository root. The plugin runs as part of the normal Maven build lifecycle. A Checkstyle violation causes the build to fail.
+
+To check style locally without running the full build:
+
+```bash
+mvn checkstyle:check
+```
+
+## IDE setup
+
+ArkCase is a standard Maven project with the conventional directory layout, so any IDE that supports Maven will import it correctly.
+
+<AccordionGroup>
+  <Accordion title="IntelliJ IDEA">
+    Open the root `pom.xml` as a project. IntelliJ will resolve all modules automatically. You can configure a Tomcat run configuration pointing at `$TOMCAT_HOME` and set the deployment artifact to `arkcase.war`.
+  </Accordion>
+  <Accordion title="Eclipse">
+    Use **File → Import → Existing Maven Projects** and select the repository root. Eclipse resolves the module graph from `pom.xml`. The M2Eclipse plugin (bundled in recent Eclipse versions) handles the import.
+  </Accordion>
+  <Accordion title="Visual Studio Code">
+    VS Code works well as a code editor with the Java Extension Pack, but it cannot deploy the WAR to Tomcat from within itself. Use VS Code for reading and editing source, then deploy manually using the steps above.
+  </Accordion>
+</AccordionGroup>
+
+<Tip>
+The ArkCase development team has used IntelliJ IDEA and Eclipse. VS Code is documented in the README as a code editor only — manual WAR deployment is required when using it.
+</Tip>
+
+## Version
+
+The current release version is **2021.03** (`groupId: com.armedia`, `artifactId: acm`). This version string appears in the WAR file name and in any artifact coordinates published to Nexus.

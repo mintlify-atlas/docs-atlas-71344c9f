@@ -1,0 +1,250 @@
+---
+title: "Search API — faceted and advanced Solr search"
+description: "REST endpoints for faceted search, advanced Solr queries, object-type filtering, user search, and autocomplete suggestions in ArkCase."
+---
+
+ArkCase's Search API is a thin HTTP layer over an embedded Solr instance. Every search request is translated into a Solr query and executed via `ExecuteSolrQuery`. Search results are returned as raw Solr JSON (the `response` wrapper with `numFound`, `start`, and `docs` fields). All endpoints are mounted at `/api/v1/plugin/search`.
+
+<Note>
+Query strings sent to these endpoints must be URL-encoded. Solr field names follow the ArkCase Solr schema conventions — for example, `object_type_s`, `assignee_id_lcs`, `status_lcs`, `create_date_tdt`.
+</Note>
+
+---
+
+## GET /api/v1/plugin/search/facetedSearch
+
+Run a faceted search across all ArkCase objects. Applies the configured facet keys and optional filter queries. Supports CSV/spreadsheet export via the `export` parameter.
+
+**Source:** `FacetedSearchAPIController.java` — `@RequestMapping(value = "/facetedSearch", method = RequestMethod.GET)`
+
+### Query parameters
+
+<ParamField query="q" type="string">
+  Search query string. URL-encoded. Special characters are escaped before being passed to Solr. May be combined with `unescapedQuery`.
+</ParamField>
+
+<ParamField query="start" type="number" default="0">
+  Zero-based result offset for pagination.
+</ParamField>
+
+<ParamField query="n" type="number" default="500">
+  Maximum number of results to return.
+</ParamField>
+
+<ParamField query="filters" type="string[]">
+  One or more filter query strings (repeatable `filters=` parameters). Each value is URL-decoded and passed to `FacetedSearchService.buildSolrQuery`.
+</ParamField>
+
+<ParamField query="join" type="string">
+  Additional Solr join query appended to the row query parameters.
+</ParamField>
+
+<ParamField query="s" type="string" default="create_date_tdt DESC">
+  Solr sort specification, e.g. `"modified_date_tdt DESC"`.
+</ParamField>
+
+<ParamField query="export" type="string">
+  When set (e.g. `"csv"`), the response is a downloadable file in the requested format instead of JSON.
+</ParamField>
+
+<ParamField query="fields" type="string[]">
+  Solr field names to include in an export. Default: `parent_number_lcs`, `parent_type_s`, `modified_date_tdt`.
+</ParamField>
+
+<ParamField query="reportName" type="string" default="report">
+  Filename stem for the exported report.
+</ParamField>
+
+<ParamField query="unescapedQuery" type="string">
+  A query fragment that is appended to `q` without Solr character escaping. Use carefully.
+</ParamField>
+
+### Response
+
+Raw Solr JSON response from the `ADVANCED_SEARCH` core.
+
+<ResponseField name="response.numFound" type="number">
+  Total number of matching documents.
+</ResponseField>
+
+<ResponseField name="response.start" type="number">
+  Offset of the first returned result.
+</ResponseField>
+
+<ResponseField name="response.docs" type="object[]">
+  Array of matching Solr documents.
+</ResponseField>
+
+<ResponseField name="facet_counts" type="object">
+  Facet bucket counts keyed by configured facet fields.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/search/facetedSearch?q=evidence&n=25&s=create_date_tdt+DESC"
+```
+
+---
+
+## GET /api/v1/plugin/search/advancedSearch
+
+Execute a raw Solr advanced-search query via HTTP GET. Suitable for short queries.
+
+**Source:** `AdvancedSearchAPIController.java` — `@RequestMapping(value = "/advancedSearch", method = RequestMethod.GET)`
+
+### Query parameters
+
+<ParamField query="q" type="string" required>
+  Solr query string. Example: `object_type_s:CASE_FILE AND creator_lcs:ann-acm`
+</ParamField>
+
+<ParamField query="s" type="string" default="">
+  Sort specification. Example: `create_date_tdt DESC`.
+</ParamField>
+
+<ParamField query="start" type="number" default="0">
+  Zero-based result offset.
+</ParamField>
+
+<ParamField query="n" type="number" default="10">
+  Maximum number of results.
+</ParamField>
+
+<ParamField query="fl" type="string">
+  Comma-separated list of Solr fields to return (field list projection).
+</ParamField>
+
+### Response
+
+Raw Solr JSON from the `ADVANCED_SEARCH` core.
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/search/advancedSearch?q=object_type_s:CASE_FILE+AND+status_lcs:ACTIVE&n=10"
+```
+
+---
+
+## POST /api/v1/plugin/search/advancedSearch
+
+Execute an advanced-search query via HTTP POST, allowing indefinitely long query strings in the request body.
+
+**Source:** `AdvancedSearchAPIController.java` — `@RequestMapping(value = "/advancedSearch", method = RequestMethod.POST)`
+
+### Request body
+
+<ParamField body="q" type="string" required>
+  Solr query string.
+</ParamField>
+
+<ParamField body="s" type="string">
+  Sort specification.
+</ParamField>
+
+<ParamField body="start" type="number" default="0">
+  Zero-based result offset.
+</ParamField>
+
+<ParamField body="n" type="number" default="10">
+  Maximum number of results.
+</ParamField>
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/search/advancedSearch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "q": "catch_all:test* AND object_type_s:CASE_FILE",
+    "start": 0,
+    "n": 10,
+    "s": "create_date_tdt DESC"
+  }'
+```
+
+---
+
+## GET /api/v1/plugin/search/{objectType}
+
+Search for objects of a specific type. Automatically builds a Solr query of the form `object_type_s:<objectType>` and applies optional assignee filtering, active-only filtering, and plugin-registered filter and sort mappings.
+
+**Source:** `SearchObjectByTypeAPIController.java` — `@RequestMapping(value = "/{objectType}", method = RequestMethod.GET)`
+
+### Path parameters
+
+<ParamField path="objectType" type="string" required>
+  Solr object type value, e.g. `"CASE_FILE"`, `"COMPLAINT"`, `"TASK"`.
+</ParamField>
+
+### Query parameters
+
+<ParamField query="s" type="string" default="">
+  Sort field name (mapped through plugin sort configuration).
+</ParamField>
+
+<ParamField query="start" type="number" default="0">
+  Zero-based result offset.
+</ParamField>
+
+<ParamField query="n" type="number" default="10">
+  Maximum number of results.
+</ParamField>
+
+<ParamField query="assignee" type="string">
+  Filter to objects assigned to this user ID.
+</ParamField>
+
+<ParamField query="activeOnly" type="boolean" default="true">
+  When `true`, excludes objects with status `COMPLETE`, `DELETE`, `CLOSED`, `CLOSE`, `INVALID`, or `INACTIVE`.
+</ParamField>
+
+<ParamField query="filters" type="string">
+  Comma-separated list of plugin-registered filter names to apply.
+</ParamField>
+
+<ParamField query="searchQuery" type="string">
+  Free-text search applied across plugin-configured search properties.
+</ParamField>
+
+<ParamField query="objectSubTypes" type="string[]">
+  Restrict results to specific sub-types (repeatable parameter).
+</ParamField>
+
+### Response
+
+Raw Solr JSON from the `ADVANCED_SEARCH` core.
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/search/CASE_FILE?n=20&activeOnly=true&assignee=ann-acm"
+```
+
+---
+
+## GET /api/v1/plugin/search/suggest
+
+Return autocomplete suggestions for a query string from the Solr suggester component.
+
+**Source:** `SuggesterAPIController.java` — `@RequestMapping(value = "/suggest", method = RequestMethod.GET)`
+
+### Query parameters
+
+<ParamField query="q" type="string" required>
+  The partial query string to generate suggestions for.
+</ParamField>
+
+<ParamField query="core" type="string" default="ADVANCED">
+  Solr core to query. Currently always resolves to `ADVANCED_SUGGESTER_SEARCH`.
+</ParamField>
+
+<ParamField query="filter" type="string[]">
+  Optional filter queries to restrict suggestion results (repeatable parameter). `hidden_b:false` is always appended.
+</ParamField>
+
+### Response
+
+Raw Solr suggester JSON response.
+
+```bash
+curl -k -b cookies.txt \
+  "https://arkcase.local/arkcase/api/v1/plugin/search/suggest?q=evid"
+```

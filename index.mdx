@@ -1,97 +1,64 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "ArkCase: Open Source Case Management Platform"
+description: "ArkCase is an open source case management platform for government and enterprise, built on Spring, Activiti, and Alfresco with a plugin architecture."
 ---
 
-## Setting up
+ArkCase is an open source, Java-based case management platform built by Armedia to accelerate government and enterprise IT modernization initiatives. It ships with a rich plugin system, a built-in Activiti workflow engine, Alfresco document management, Apache Solr search, and a full Angular-based web UI — all deployable as a single WAR on Apache Tomcat.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Build and run ArkCase locally in a Vagrant VM with step-by-step instructions.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Architecture" icon="sitemap" href="/architecture">
+    Understand the layered plugin and service architecture that powers ArkCase.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Case Management" icon="folder-open" href="/features/case-management">
+    Create, track, and resolve case files with queues, participants, and workflows.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/overview">
+    Explore the REST API for cases, tasks, documents, search, and more.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What you can do with ArkCase
 
-Everything you need to create world-class documentation.
+ArkCase provides end-to-end case lifecycle management for government agencies and enterprises. Out of the box, it supports:
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+- **Case Files** — Track investigations, requests, and cases from intake to resolution
+- **Tasks & Workflows** — Assign ad-hoc and process-driven tasks with Activiti BPMN
+- **Document Management** — Upload, version, and manage documents via Alfresco ECM
+- **Complaints** — Receive and route incoming complaints with configurable status workflows
+- **Search** — Full-text and faceted search powered by Apache Solr
+- **FOIA & Privacy** — Pre-built Freedom of Information Act and privacy request applications
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Set up prerequisites">
+    Install Java 8, Maven 3.5+, VirtualBox, Vagrant, Tomcat 9, Node.js, and Yarn. See the [Quick Start guide](/quickstart) for the full list.
+  </Step>
+  <Step title="Build the Vagrant VM">
+    Clone the `arkcase-ce` repository and run `vagrant up` to spin up Solr, ActiveMQ, MySQL, Alfresco, and Pentaho.
+  </Step>
+  <Step title="Build and deploy ArkCase">
+    Run `mvn -DskipITs clean install` in the ArkCase repository root, then copy the generated WAR to Tomcat's `webapps/` directory.
+  </Step>
+  <Step title="Log in">
+    Open `https://arkcase-ce.local/arkcase` in your browser and sign in with the default admin credentials to start managing cases.
+  </Step>
+</Steps>
+
+<CardGroup cols={2}>
+  <Card title="Plugin System" icon="puzzle-piece" href="/developer/plugin-system">
+    Learn how ArkCase's plugin model lets you add new object types and REST endpoints.
+  </Card>
+  <Card title="Pipeline Handlers" icon="filter" href="/developer/pipeline-handlers">
+    Customize the save, update, and delete pipelines with pre- and post-handlers.
+  </Card>
+  <Card title="Integrations" icon="plug" href="/integrations/alfresco">
+    Connect ArkCase to Alfresco, ActiveMQ, LDAP, and Microsoft Exchange.
+  </Card>
+  <Card title="Administration" icon="gear" href="/admin/user-management">
+    Manage users, groups, roles, and data access control policies.
+  </Card>
+</CardGroup>

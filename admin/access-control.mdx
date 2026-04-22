@@ -1,0 +1,127 @@
+---
+title: "Data access control and permissions in ArkCase"
+description: "ArkCase enforces fine-grained data access control alongside role-based security. Learn how DAC rules, participants, and object-level permissions work."
+---
+
+ArkCase enforces security at two distinct layers. Role-based access control (RBAC) determines which application features a user can reach — for example, whether they can open the complaints module or run an administrative report. Data access control (DAC) sits below that and decides, at query time, which individual records a user is allowed to see within the features they can access. Both layers must be satisfied before a user can interact with any data.
+
+## Role-based access control
+
+RBAC in ArkCase is built on Spring Security and a custom privilege model managed by `acm-service-functional-access-control`.
+
+### Privilege model
+
+Each ArkCase plugin declares a set of named privileges that gate access to its REST endpoints and UI actions. At login, ArkCase resolves the authenticated user's group memberships, maps those groups to application roles (`ApplicationRolesToGroupsConfig`), and then maps those roles to privilege keys (`ApplicationRolesToPrivilegesConfig`). The resulting privilege set is stored in the HTTP session as `acm_privileges`.
+
+`FunctionalAccessServiceImpl` exposes this chain:
+
+```java
+// Returns all roles that include a given privilege
+public List<String> getRolesByPrivilege(String privilege) {
+    return rolesToPrivilegesConfig.getRolesToPrivileges().entrySet()
+        .stream()
+        .filter(entry -> entry.getValue().contains(privilege))
+        .map(Map.Entry::getKey)
+        .collect(Collectors.toList());
+}
+```
+
+### API-level enforcement
+
+Controllers guard operations using the session privilege map. `UserInfoAPIController` exposes the user's full privilege set:
+
+```java
+// GET /api/v1/users/userPrivileges
+public Set<String> getUserPrivileges(Authentication authentication) {
+    return getAcmUserService().getUserPrivileges(authentication.getName());
+}
+```
+
+The functional access control module also provides lookup endpoints:
+
+- `GetApplicationRolesAPIController` — lists all defined application roles
+- `GetApplicationRolesToGroupsAPIController` — returns the role-to-group mapping
+- `GetGroupsByPrivilegeAPIController` — finds groups that carry a specific privilege
+- `GetUsersByPrivilegeAndGroupAPIController` — finds users eligible for a role within a group
+- `SaveApplicationRolesToGroupsAPIController` — persists role-to-group changes
+
+## Data access control (DAC)
+
+DAC rules complement RBAC by filtering search results and access checks at the object level. Rules are stored in the ArkCase configuration and loaded by `AccessControlRuleChecker`.
+
+<Note>
+DAC rules are evaluated at query time via Solr. When a user searches for records, ArkCase appends a filter query derived from the applicable DAC rules before the request is sent to Solr. Records that the user is not permitted to see are excluded from the result set entirely, rather than being returned and then hidden in the UI.
+</Note>
+
+### AccessControlRule model
+
+Each `AccessControlRule` record specifies:
+
+```java
+public class AccessControlRule {
+    private String actionName;        // e.g. "findById", "saveDocument"
+    private String objectType;        // e.g. "CASE_FILE", "COMPLAINT"
+    private String objectSubType;
+    private Map<String, Object> objectProperties;
+    private List<String> userRolesAll;   // user must have ALL of these roles
+    private List<String> userRolesAny;   // user must have ANY of these roles
+    private List<String> userIsParticipantTypeAny; // user must be this participant type on the object
+}
+```
+
+A rule passes when all specified conditions are satisfied: role constraints (`userRolesAll`, `userRolesAny`) are evaluated against the user's roles, and `userIsParticipantTypeAny` is evaluated against the participants attached to the specific object.
+
+### AccessControlRulesAPIController
+
+`AccessControlRulesAPIController` exposes the current DAC rule set over REST:
+
+```java
+// GET /api/v1/service/dataaccess/rules
+// Returns the full AccessControlRules configuration
+@RequestMapping(method = RequestMethod.GET, produces = MediaType.APPLICATION_JSON_VALUE)
+public AccessControlRules getConfiguration(Authentication authentication) {
+    return accessControlRuleChecker.getAccessControlRules();
+}
+```
+
+This endpoint is useful for auditing what rules are active or for diagnosing unexpected access denials.
+
+## Functional access control
+
+The `acm-service-functional-access-control` module manages the mapping between application roles, groups, and privileges. It is responsible for:
+
+- Storing and retrieving the role-to-group mapping (persisted to the config server via `ConfigurationPropertyService`)
+- Removing a group from all role mappings when that group is deleted (handled by listening to `LdapGroupDeletedEvent` and `AdHocGroupDeletedEvent`)
+- Providing Solr-backed group and user lookup filtered by role authorization
+
+Changes to role-to-group assignments fire a `FunctionalAccessUpdatedEvent` so that any cached privilege sets can be invalidated.
+
+## Object participants
+
+`AcmParticipant` (`acm-service-participants`) attaches a named role to a user or group on a specific object instance. The `acm_participant` table stores:
+
+| Column | Description |
+|--------|-------------|
+| `cm_object_type` | The type of the parent object (e.g. `CASE_FILE`) |
+| `cm_object_id` | The ID of the parent object |
+| `cm_participant_type` | The participant role string (e.g. `assignee`, `approver`, `reader`, `follower`, `owning group`) |
+| `cm_participant_ldap_id` | The LDAP user ID or group name |
+
+Each `AcmParticipant` can have one or more `AcmParticipantPrivilege` records that grant or deny specific actions on that object. This is the mechanism by which DAC rules referencing `userIsParticipantTypeAny` work: at query time ArkCase knows which participant type, if any, the current user holds on each object.
+
+The `ListAllParticipantsByObjectTypeAndObjectId` controller retrieves the full participant list for any object, and `FindParticipantTypesForObjectTypeNameAPIController` returns the valid participant type strings for a given object type.
+
+## Object locking
+
+`acm-service-object-lock` prevents concurrent edits by acquiring a named lock on an object before a mutating operation begins. The `@AcmAcquireObjectLock` annotation is applied to service methods:
+
+```java
+// Acquires a WRITE lock on the FILE object identified by the first argument.
+// The lock expires after 600,000 ms (10 minutes) if not explicitly released.
+@AcmAcquireObjectLock(objectIdArgIndex = 0, objectType = "FILE", lockType = "WRITE", expiryTimeInMilliseconds = 600_000)
+public String downloadWithLock(Long id) { ... }
+```
+
+Companion annotations `@AcmReleaseObjectLock` and `@AcmAcquireAndReleaseObjectLock` handle lock release. `ReleaseExpiredLocksJobDescriptor` runs on a schedule to clean up locks whose expiry time has passed, ensuring that a crashed client cannot permanently block editing.
+
+Lock state is persisted to the `AcmObjectLock` JPA entity and indexed in Solr by `AcmObjectLockToSolrTransformer` so that the UI can show lock indicators without querying the database.

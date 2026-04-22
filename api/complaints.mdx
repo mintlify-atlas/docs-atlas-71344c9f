@@ -1,0 +1,216 @@
+---
+title: "Complaints API — create and manage complaints"
+description: "REST endpoints for the ArkCase complaint lifecycle: create or update, retrieve by ID or number, list by user, look up list-of-values, and trigger workflows."
+---
+
+The Complaints API manages the complaint lifecycle in ArkCase — from creation through retrieval and status transitions. Complaints support approver-based workflows via Activiti: when `approvers` are supplied in the request body, the list is forwarded to the workflow engine after the complaint is saved. All endpoints are mounted at `/api/v1/plugin/complaint` (or `/api/latest/plugin/complaint`).
+
+---
+
+## POST /api/v1/plugin/complaint
+
+Create a new complaint or update an existing one. When `complaintId` is present in the request body, the endpoint performs an update; when absent, a new complaint is created.
+
+**Source:** `CreateComplaintAPIController.java` — `@RequestMapping(method = RequestMethod.POST)`
+
+### Request body
+
+<ParamField body="complaintId" type="number">
+  Database ID of the complaint to update. Omit to create a new complaint.
+</ParamField>
+
+<ParamField body="complaintTitle" type="string">
+  Human-readable title for the complaint.
+</ParamField>
+
+<ParamField body="complaintType" type="string">
+  Type of complaint from the `complaintTypes` lookup (see [GET /api/v1/plugin/complaint/types](#get-apiv1plugincomplainttypes)).
+</ParamField>
+
+<ParamField body="priority" type="string">
+  Complaint priority from the `priorities` lookup (see [GET /api/v1/plugin/complaint/priorities](#get-apiv1plugincomplaintpriorities)).
+</ParamField>
+
+<ParamField body="details" type="string">
+  Narrative description of the complaint.
+</ParamField>
+
+<ParamField body="participants" type="object[]">
+  Participant objects assigning roles (e.g. assignee, follower) to users.
+</ParamField>
+
+<ParamField body="approvers" type="string[]">
+  List of approver user IDs forwarded to the Activiti engine. Not persisted to the database.
+</ParamField>
+
+### Response
+
+<ResponseField name="complaintId" type="number">
+  Database ID of the saved complaint.
+</ResponseField>
+
+<ResponseField name="complaintNumber" type="string">
+  System-generated human-readable complaint number.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current complaint status.
+</ResponseField>
+
+<ResponseField name="created" type="string">
+  ISO-8601 creation timestamp.
+</ResponseField>
+
+<ResponseField name="modified" type="string">
+  ISO-8601 last-modified timestamp.
+</ResponseField>
+
+<ResponseField name="approvers" type="string[]">
+  Echoed back from the request. Not stored in the database.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  -X POST https://arkcase.local/arkcase/api/v1/plugin/complaint \
+  -H "Content-Type: application/json" \
+  -d '{
+    "complaintTitle": "Blocked driveway on Oak Ave",
+    "complaintType": "General",
+    "priority": "Medium",
+    "details": "Vehicle blocking driveway since 08:00."
+  }'
+```
+
+---
+
+## GET /api/v1/plugin/complaint/byId/{complaintId}
+
+Retrieve a single complaint by its database ID. Raises a view event that is audited.
+
+**Source:** `FindComplaintByIdAPIController.java` — `@RequestMapping(value = "/byId/{complaintId}", method = RequestMethod.GET)`
+
+### Path parameters
+
+<ParamField path="complaintId" type="number" required>
+  Database ID of the complaint to retrieve.
+</ParamField>
+
+### Response
+
+<ResponseField name="complaintId" type="number">
+  Database ID.
+</ResponseField>
+
+<ResponseField name="complaintNumber" type="string">
+  Human-readable complaint number.
+</ResponseField>
+
+<ResponseField name="complaintTitle" type="string">
+  Complaint title.
+</ResponseField>
+
+<ResponseField name="complaintType" type="string">
+  Complaint type.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current status.
+</ResponseField>
+
+<ResponseField name="priority" type="string">
+  Priority.
+</ResponseField>
+
+<ResponseField name="participants" type="object[]">
+  Participant list with decorated assigned-object participant data.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  https://arkcase.local/arkcase/api/v1/plugin/complaint/byId/2001
+```
+
+---
+
+## GET /api/v1/plugin/complaint/forUser/{user}
+
+List all complaints created by or assigned to a given user.
+
+**Source:** `FindComplaintsByUserAPIController.java` — `@RequestMapping(value = "/forUser/{user:.+}", method = RequestMethod.GET)`
+
+### Path parameters
+
+<ParamField path="user" type="string" required>
+  Username (may contain dots and other characters — matched with the `{user:.+}` pattern).
+</ParamField>
+
+### Response
+
+Returns a JSON array of `ComplaintListView` objects, a lightweight projection of the complaint suitable for list displays.
+
+<ResponseField name="complaintId" type="number">
+  Database ID.
+</ResponseField>
+
+<ResponseField name="complaintNumber" type="string">
+  Human-readable complaint number.
+</ResponseField>
+
+<ResponseField name="complaintTitle" type="string">
+  Complaint title.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current status.
+</ResponseField>
+
+<ResponseField name="created" type="string">
+  ISO-8601 creation timestamp.
+</ResponseField>
+
+```bash
+curl -k -b cookies.txt \
+  https://arkcase.local/arkcase/api/v1/plugin/complaint/forUser/ann-acm
+```
+
+---
+
+## GET /api/v1/plugin/complaint/priorities
+
+Return the list of configured complaint priority values from the `priorities` lookup table.
+
+**Source:** `GetComplaintListOfValuesAPIController.java` — `@RequestMapping(value = "priorities", method = RequestMethod.GET)`
+
+### Response
+
+Returns a JSON array of strings.
+
+```json
+["Low", "Medium", "High", "Expedite"]
+```
+
+```bash
+curl -k -b cookies.txt \
+  https://arkcase.local/arkcase/api/v1/plugin/complaint/priorities
+```
+
+---
+
+## GET /api/v1/plugin/complaint/types
+
+Return the list of configured complaint type values from the `complaintTypes` lookup table.
+
+**Source:** `GetComplaintListOfValuesAPIController.java` — `@RequestMapping(value = "types", method = RequestMethod.GET)`
+
+### Response
+
+Returns a JSON array of strings.
+
+```json
+["General", "Noise", "Property", "Traffic"]
+```
+
+```bash
+curl -k -b cookies.txt \
+  https://arkcase.local/arkcase/api/v1/plugin/complaint/types
+```

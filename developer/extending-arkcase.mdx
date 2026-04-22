@@ -1,0 +1,247 @@
+---
+title: "Extending ArkCase with custom modules"
+description: "Add new domain objects, REST endpoints, and business rules to ArkCase by implementing core interfaces and registering Spring beans in the plugin framework."
+---
+
+ArkCase is designed to be extended rather than modified. New domain objects, REST endpoints, business rules, and UI screens can all be added as independent Maven modules that plug into the existing Spring context. The framework provides a set of core interfaces that every business object should implement, a plugin registration mechanism so the system knows which object types exist, and a Spring application-event bus for audit and notification.
+
+## Core interfaces
+
+All domain objects in ArkCase implement interfaces from `com.armedia.acm.core`. Implementing the right combination of interfaces determines which framework services — data access control, audit, notifications, business rules — are applied to your object.
+
+### AcmObject
+
+`AcmObject` is the root marker interface. Every POJO that represents a business object must implement it:
+
+```java
+// acm-core-api/src/main/java/com/armedia/acm/core/AcmObject.java
+
+public interface AcmObject
+{
+    /**
+     * Specify what type of object this is; determines the data access control,
+     * business processes, and business rules to be applied.
+     * The value returned must match the "name" property for an AcmObjectType bean
+     * in the war project.
+     */
+    String getObjectType();
+
+    Long getId();
+}
+```
+
+The string returned by `getObjectType()` is the canonical identifier for the object in Solr, in audit records, in business rules, and in URL paths. It must match the `name` property of the corresponding `AcmObjectType` Spring bean.
+
+### AcmStatefulEntity
+
+Objects that have a lifecycle status implement `AcmStatefulEntity`:
+
+```java
+// acm-core-api/src/main/java/com/armedia/acm/core/AcmStatefulEntity.java
+
+public interface AcmStatefulEntity
+{
+    String getStatus();
+    void setStatus(String status);
+}
+```
+
+Status values are plain strings (for example `"ACTIVE"`, `"CLOSED"`, `"DELETE"`). Pipeline handlers and business rules inspect the status to decide what actions to take.
+
+### AcmNotifiableEntity
+
+Objects that can trigger email or in-application notifications implement `AcmNotifiableEntity`:
+
+```java
+// acm-core-api/src/main/java/com/armedia/acm/core/AcmNotifiableEntity.java
+
+public interface AcmNotifiableEntity
+{
+    Set<AcmNotificationReceiver> getReceivers();
+
+    String getNotifiableEntityTitle();
+
+    @JsonIgnore
+    default String getNotifiableEntityNumber()
+    {
+        return "";
+    }
+}
+```
+
+`getReceivers()` returns the set of users or groups that should be notified about events on this object. `getNotifiableEntityTitle()` provides the human-readable title included in notification messages.
+
+### AcmTitleEntity
+
+Objects with a display title implement `AcmTitleEntity`:
+
+```java
+// acm-core-api/src/main/java/com/armedia/acm/core/AcmTitleEntity.java
+
+public interface AcmTitleEntity
+{
+    String getTitle();
+}
+```
+
+## Defining a new domain object
+
+A new domain object is a JPA entity that implements the appropriate core interfaces. A minimal object that participates in access control, audit, and notifications would implement `AcmObject`, `AcmStatefulEntity`, and `AcmNotifiableEntity`.
+
+```java
+@Entity
+@Table(name = "acm_my_object")
+public class MyObject implements AcmObject, AcmStatefulEntity, AcmNotifiableEntity
+{
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Column(name = "cm_id")
+    private Long id;
+
+    @Column(name = "cm_status")
+    private String status;
+
+    @Column(name = "cm_title")
+    private String title;
+
+    // AcmObject
+    @Override
+    public String getObjectType() { return "MY_OBJECT"; }
+
+    @Override
+    public Long getId() { return id; }
+
+    // AcmStatefulEntity
+    @Override
+    public String getStatus() { return status; }
+
+    @Override
+    public void setStatus(String status) { this.status = status; }
+
+    // AcmNotifiableEntity
+    @Override
+    public Set<AcmNotificationReceiver> getReceivers() { ... }
+
+    @Override
+    public String getNotifiableEntityTitle() { return title; }
+}
+```
+
+Register the object type with the plugin by declaring its type name in the `suportedObjectTypesNames` list of your `AcmPlugin` bean:
+
+```xml
+<bean id="myObjectPlugin" class="com.armedia.acm.pluginmanager.model.AcmPlugin">
+    <property name="pluginName" value="My Object Plugin"/>
+    <property name="suportedObjectTypesNames">
+        <list>
+            <value>MY_OBJECT</value>
+        </list>
+    </property>
+    <property name="configurationPropertyService" ref="configurationPropertyService"/>
+</bean>
+```
+
+## Adding REST endpoints
+
+REST controllers use standard Spring MVC annotations. Secure each method with `@PreAuthorize` so that Spring Security enforces the same privilege that is declared in the plugin's `urlPrivileges` list:
+
+```java
+@Controller
+@RequestMapping("/api/v1/plugin/myobject")
+public class MyObjectAPIController
+{
+    @PreAuthorize("hasPermission(#id, 'MY_OBJECT', 'read|group-read|write|group-write')")
+    @RequestMapping(value = "/{id}", method = RequestMethod.GET)
+    @ResponseBody
+    public MyObject getMyObject(@PathVariable Long id, Authentication authentication)
+    {
+        // retrieve and return the object
+    }
+
+    @PreAuthorize("hasPermission(null, 'MY_OBJECT', 'write|group-write')")
+    @RequestMapping(method = RequestMethod.POST)
+    @ResponseBody
+    public MyObject saveMyObject(
+            @RequestBody MyObject myObject,
+            Authentication authentication,
+            HttpSession session) throws PipelineProcessException
+    {
+        // validate and delegate to the save service
+    }
+}
+```
+
+Add a matching `AcmPluginUrlPrivilege` entry to your `AcmPlugin` bean for every `@RequestMapping` so `AcmPluginRoleBasedAccessInterceptor` knows which privilege is required at the URL level.
+
+## Publishing events
+
+ArkCase uses Spring's `ApplicationEventPublisher` to broadcast `AcmEvent` instances. Every save, status change, or notable business action should publish an event so the audit service, notification service, and any custom listeners can react without tight coupling.
+
+`AcmEvent` (`com.armedia.acm.core.model.AcmEvent`) extends `ApplicationEvent` and carries the standard fields needed for audit records:
+
+```java
+// acm-core-api/src/main/java/com/armedia/acm/core/model/AcmEvent.java
+
+public abstract class AcmEvent extends ApplicationEvent
+{
+    private String eventType;        // e.g. "com.armedia.acm.myobject.created"
+    private String eventDescription;
+    private String userId;
+    private Date eventDate;
+    private boolean succeeded;
+    private String ipAddress;
+    private String objectType;       // matches AcmObject.getObjectType()
+    private Long objectId;
+    private Long parentObjectId;
+    private String parentObjectType;
+    private String parentObjectName;
+    private Map<String, Object> eventProperties;
+    private String diffDetailsAsJson;
+}
+```
+
+To fire an event, inject `ApplicationEventPublisher` and call `publishEvent`:
+
+```java
+@Autowired
+private ApplicationEventPublisher applicationEventPublisher;
+
+public void createMyObject(MyObject obj, Authentication auth)
+{
+    MyObjectCreatedEvent event = new MyObjectCreatedEvent(obj);
+    event.setEventType("com.example.myobject.created");
+    event.setObjectType(obj.getObjectType());
+    event.setObjectId(obj.getId());
+    event.setUserId(auth.getName());
+    event.setEventDate(new Date());
+    event.setSucceeded(true);
+
+    applicationEventPublisher.publishEvent(event);
+}
+```
+
+Any Spring bean that implements `ApplicationListener<MyObjectCreatedEvent>` (or uses `@EventListener`) will receive the event. The audit service and notification service are already registered listeners for all `AcmEvent` subtypes.
+
+## Extra plugins
+
+The `acm-plugins/acm-extra-plugins` directory holds optional integrations that are not part of the default installation:
+
+| Module | Purpose |
+|--------|---------|
+| `acm-ms-outlook-plugin` | Microsoft Outlook calendar and folder integration |
+| `acm-onlyoffice-plugin` | OnlyOffice document editing integration |
+| `acm-wopi-plugin` | WOPI protocol support for browser-based editing |
+| `acm-alfresco-rma-integration` | Alfresco Records Management integration |
+| `acm-personnel-security-plugin` | Personnel security clearance workflows |
+
+## Standard application pattern
+
+The two reference implementations for full ArkCase applications are `acm-foia` (Freedom of Information Act request management) and `acm-privacy` (privacy request management). Both follow the same pattern:
+
+- A top-level Maven module that aggregates the standard ArkCase WAR with application-specific plugins.
+- A separate configuration repository (based on the `.arkcase` config server repository) that overrides default settings.
+- Custom object types that implement `AcmObject`, `AcmStatefulEntity`, and `AcmNotifiableEntity`.
+- Application-specific pipeline handlers registered in Spring XML files.
+- Custom Drools spreadsheet rules for business logic (due date calculation, queue routing, document generation).
+
+The GitLab CI pipeline (`deploy_backend_foia_dev` and `deploy_backend_privacy_dev` jobs in `.gitlab-ci.yml`) shows how these applications are deployed independently from the core build.

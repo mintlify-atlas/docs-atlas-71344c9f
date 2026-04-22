@@ -1,0 +1,134 @@
+---
+title: "LDAP and Active Directory integration"
+description: "ArkCase syncs users and groups from LDAP or Active Directory. Learn how to configure LDAP sync, authentication, and group-based access control."
+---
+
+ArkCase delegates user identity to an external LDAP directory or Microsoft Active Directory. The platform does not maintain its own user database for authentication; instead, it synchronizes users and groups from the directory on a scheduled basis and enforces access control through the resulting ArkCase group memberships. The integration spans two services: `acm-service-users` (which owns the sync) and `acm-service-login` (which owns authentication).
+
+## LDAP sync
+
+The `acm-service-ldap-syncer` module defines the `ExternalLdapSyncer` interface and the `ExternalLdapSyncLauncher` event listener. When the ArkCase LDAP sync completes, `ExternalLdapSyncLauncher` picks up the `AcmLdapSyncEvent` and calls `initiateSync()` on every registered `ExternalLdapSyncer` bean:
+
+```java
+// acm-services/acm-service-ldap-syncer/src/main/java/com/armedia/acm/services/ldap/syncer/ExternalLdapSyncLauncher.java:54-58
+@Override
+public void onApplicationEvent(AcmLdapSyncEvent event) {
+    Map<String, ExternalLdapSyncer> ldapSyncers =
+        springContextHolder.getAllBeansOfType(ExternalLdapSyncer.class);
+    ldapSyncers.values().forEach(syncer -> syncer.initiateSync());
+}
+```
+
+The user-facing sync is triggered through `LdapSyncAPIController`, which exposes two REST endpoints:
+
+```java
+// acm-services/acm-service-users/src/main/java/com/armedia/acm/services/users/web/api/LdapSyncAPIController.java
+@RequestMapping({ "/api/v1/ldap", "/api/latest/ldap" })
+public class LdapSyncAPIController {
+
+    // Sync only changes since last sync
+    @RequestMapping(value = "/{directory:.+}/partial-sync", method = RequestMethod.POST)
+    public ResponseEntity initiatePartialSync(@PathVariable String directory, ...) { ... }
+
+    // Full re-sync of all users and groups
+    @RequestMapping(value = "/{directory:.+}/full-sync", method = RequestMethod.POST)
+    public ResponseEntity initiateFullSync(@PathVariable String directory, ...) { ... }
+}
+```
+
+The `{directory}` path variable maps to an `AcmLdapSyncConfig` bean named `{directory}_sync`. Both partial and full sync are non-blocking; `LdapSyncService.initiateSync()` runs the operation asynchronously.
+
+<Tip>
+Trigger a manual full sync via `POST /api/v1/ldap/{directory}/full-sync` when you add new users to LDAP and need them in ArkCase immediately, without waiting for the next scheduled run.
+</Tip>
+
+## Authentication
+
+Authentication is handled by `acm-service-login`, which provides Spring Security integration for three authentication mechanisms:
+
+<AccordionGroup>
+  <Accordion title="LDAP / Active Directory">
+    The default authentication path uses Spring LDAP (`spring.ldap.version=2.3.3.RELEASE`) with `ActiveDirectoryContextSource` for AD-specific bind logic. Activate the `ldap` Spring profile with the JVM flag `-Dspring.profiles.active=ldap` to enable directory-backed authentication.
+  </Accordion>
+  <Accordion title="Kerberos">
+    Kerberos single sign-on is supported through `spring-security-kerberos` (`spring.security.kerberos.version=1.0.1.RELEASE`). When a Kerberos ticket is validated, `AcmKerberosLoginSuccessHandler` takes over instead of the standard `AcmLoginSuccessHandler`:
+
+    ```java
+    // acm-services/acm-service-login/src/main/java/com/armedia/acm/auth/AcmKerberosLoginSuccessHandler.java
+    // When Kerberos is used, the browser sends a second request after authentication.
+    // This handler only sets up the user session without doing request forwarding.
+    public class AcmKerberosLoginSuccessHandler implements AuthenticationSuccessHandler { ... }
+    ```
+  </Accordion>
+  <Accordion title="SAML 2.0">
+    SAML federation is supported via `spring-security-saml2-core` (`spring.security.saml2.core.version=1.0.10.RELEASE`) using OpenSAML `2.6.4` (`opensaml.version=2.6.4`). The `AcmSamlAuthenticationProvider`, `AcmSamlProcessingFilter`, and `AcmSamlAuthenticationCheckFilter` handle assertion processing and session establishment.
+  </Accordion>
+</AccordionGroup>
+
+## Active Directory
+
+Active Directory is treated as a standard LDAP directory from ArkCase's perspective. The `ActiveDirectoryContextSource` and `ActiveDirectoryAbstractContextSource` classes in `acm-service-login` extend Spring LDAP's context source with AD-specific behaviors such as domain suffix handling and nested group resolution.
+
+To start ArkCase against an Active Directory server, set the Spring profile:
+
+```bash
+-Dspring.profiles.active=ldap
+```
+
+Configure the directory URL, base DN, bind credentials, and sync schedule in the `ldap` configuration files. Multiple directory configurations are supported; each one registers its own `AcmLdapSyncConfig` bean.
+
+## Alfresco LDAP sync
+
+Because Alfresco maintains its own internal user directory, ArkCase must synchronize that directory separately after its own LDAP sync completes. The `acm-service-alfresco-ldap-syncer` module implements `ExternalLdapSyncer` and POSTs to the Alfresco Admin Console sync endpoint:
+
+```java
+// acm-services/acm-service-alfresco-ldap-syncer/src/main/java/com/armedia/acm/services/alfresco/ldap/syncer/AlfrescoLdapSyncer.java:90-91
+ListenableFuture<ResponseEntity<SyncResult>> futureEntity =
+    restTemplate.postForEntity(config.getAdminBaseUrl(), entity, SyncResult.class);
+```
+
+`AlfrescoLdapSyncerConfig` exposes three properties:
+
+| Property | Default | Purpose |
+|---|---|---|
+| `alfresco.admin.baseurl` | `https://acm-arkcase/alfresco/s/enterprise/admin/admin-sync` | Alfresco Admin Console sync URL |
+| `alfresco.admin.username` | `admin` | Alfresco admin username |
+| `alfresco.admin.password` | `admin` | Alfresco admin password |
+
+The sync call is fire-and-forget (via `AsyncRestTemplate`). Success and failure are both recorded as `AcmServiceLdapSyncEvent` application events.
+
+## Group management
+
+LDAP groups are imported into ArkCase as ArkCase groups during sync. These groups are then used as participants on case files, complaints, and tasks, controlling which users can read, write, or manage each object. The `AcmGrantedGroupAuthority` class represents a group-derived authority in the Spring Security context.
+
+`SecureLdapController` is the base class for controllers that need to gate write operations against the LDAP management flag:
+
+```java
+// acm-services/acm-service-users/src/main/java/com/armedia/acm/services/users/web/api/SecureLdapController.java:65-73
+protected void checkIfLdapManagementIsAllowed(String directory) throws AcmAppErrorJsonMsg {
+    if (!isLdapManagementEnabled(directory)) {
+        throw new AcmAppErrorJsonMsg(
+            String.format("Updates on %s LDAP directory are not allowed!", directory), ...);
+    }
+}
+```
+
+LDAP management (creating, editing, or deleting users directly in the directory from the ArkCase UI) is enabled per directory via the `enableEditingLdapUsers` flag in `AcmLdapAuthenticateConfig`.
+
+## Secure LDAP
+
+`SecureLdapController` also validates password complexity before any write operation reaches the directory:
+
+```java
+// SecureLdapController.java:51-63
+protected void validateLdapPassword(UserDTO userDTO) throws AcmAppErrorJsonMsg {
+    List<String> violations = passwordValidationService.validate(
+        userDTO.getUserId(), userDTO.getPassword());
+    if (!violations.isEmpty()) {
+        String errorMsg = violations.stream().collect(Collectors.joining("\n"));
+        throw new AcmAppErrorJsonMsg(errorMsg, null, "password", null);
+    }
+}
+```
+
+`PasswordValidationService` enforces the password policy rules configured in ArkCase before delegating any change to the LDAP server. This prevents invalid passwords from being rejected by the directory after the UI has already accepted them.

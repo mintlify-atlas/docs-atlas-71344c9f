@@ -1,0 +1,195 @@
+---
+title: "Search and discovery with Apache Solr"
+description: "Use ArkCase's Solr-powered search to find cases, tasks, documents, and people with faceted filters, advanced queries, and type-specific searches."
+---
+
+ArkCase indexes all major object types — case files, complaints, tasks, documents, persons, users, and more — into Apache Solr through the `acm-service-search` module. Two Solr cores are used at runtime: `ADVANCED_SEARCH` (the primary core for all search queries) and `ADVANCED_SUGGESTER_SEARCH` (a dedicated suggester core for autocomplete). All search controllers are mounted at `/api/v1/plugin/search` or `/api/latest/plugin/search`, and results are returned as Solr JSON responses. Access control is enforced at query time: the `ExecuteSolrQuery` service injects per-user visibility filters so users only see objects they are permitted to read.
+
+## Faceted search
+
+Faceted search is the primary discovery surface in ArkCase. It supports free-text queries, multi-valued filter facets, pagination, sorting, and export to CSV and PDF.
+
+### v1 — FacetedSearchAPIController
+
+```
+GET /api/v1/plugin/search/facetedSearch
+```
+
+| Parameter | Default | Description |
+|---|---|---|
+| `q` | — | Free-text query. URL-encoded; special characters are escaped before submission to Solr |
+| `start` | `0` | Offset for pagination |
+| `n` | `500` | Maximum number of rows to return |
+| `filters` | — | Repeatable; each value is a JSON-encoded `{"ObjectType":"CASE_FILE"}` filter expression |
+| `join` | — | Solr join query appended as `fq` |
+| `s` | `create_date_tdt DESC` | Solr sort spec |
+| `export` | — | Output format: `csv` or `pdf`. When set, `start` is overridden to `0` and `n` to `MAX_RESULT_ROWS` |
+| `fields` | `parent_number_lcs, parent_type_s, modified_date_tdt` | Fields to include in an export |
+| `titles` | — | Column headings for export (defaults to `fields` if omitted) |
+| `unescapedQuery` | — | Query fragment appended without escaping (used for advanced filter expressions) |
+
+The controller builds a `catch_all` query, appends configured facet keys, strips hidden documents, and checks parent-object access unless the filter contains `NOTIFICATION` or `SUBSCRIPTION_EVENT` object types.
+
+### v2 — FacetedSearchAPIControllerV2
+
+```
+GET /api/v2/plugin/search/facetedSearch
+GET /api/latest/plugin/search/facetedSearch
+```
+
+The v2 controller adds three parameters over v1:
+
+| Parameter | Default | Description |
+|---|---|---|
+| `timeZone` | `0` | Timezone offset in minutes, used for date formatting in PDF exports |
+| `getParentDocument` | `false` | When `true`, fetches and embeds the parent document's `title_parseable` field into each result |
+| `fl` | — | Comma-separated list of Solr fields to return (field list projection) |
+
+The default sort in v2 is `score DESC` (relevance) rather than v1's `create_date_tdt DESC`. PDF export uses Spring's `InputStreamResource` streaming to avoid loading the entire document into memory.
+
+<Tip>
+  Use `unescapedQuery` for column-filter expressions that contain Solr syntax characters such as `[` and `]` that should not be escaped. Combine it with a `q` parameter for hybrid queries.
+</Tip>
+
+## Advanced search
+
+`AdvancedSearchAPIController` provides direct access to the `ADVANCED_SEARCH` Solr core using raw Solr query syntax. It is available as both a GET (limited by URL length) and a POST (unlimited query length).
+
+### GET
+
+```
+GET /api/latest/plugin/search/advancedSearch?q=object_type_s:CASE_FILE+AND+status_lcs:ACTIVE&start=0&n=10&s=create_date_tdt+DESC
+```
+
+### POST
+
+```
+POST /api/latest/plugin/search/advancedSearch
+Content-Type: application/json
+
+{
+  "q": "catch_all:test*+AND+object_type_s:CASE_FILE",
+  "start": 0,
+  "n": 10,
+  "s": "create_date_tdt DESC"
+}
+```
+
+| Parameter | Default | Description |
+|---|---|---|
+| `q` | Required | Solr query string |
+| `s` | `""` | Sort specification |
+| `start` | `0` | Row offset |
+| `n` | `10` | Maximum rows |
+| `fl` | — | Field list projection (GET only) |
+
+<Note>
+  The advanced search controller handles a known Alfresco/Solr edge case: `facet.range.gap=+` is rewritten to `facet.range.gap=%2B` so that the `+` is not interpreted as a space in the query string.
+</Note>
+
+A typical range query using `facet.range`:
+
+```
+/advancedSearch?q=object_type_s:COMPLAINT+AND+creator_lcs:ann-acm
+  &facet.range=create_date_tdt
+  &facet.range.start=NOW-6MONTHS
+  &facet.range.end=NOW
+  &facet.range.gap=%2B1MONTH
+```
+
+## Object-type search
+
+`SearchObjectByTypeAPIController` provides a structured search for a single object type with support for sub-types, assignee filtering, and plugin-configured sort and filter mappings.
+
+```
+GET /api/latest/plugin/search/{objectType}
+```
+
+| Parameter | Default | Description |
+|---|---|---|
+| `objectSubTypes` | — | Repeatable; filters to `object_sub_type_s:(A OR B)` |
+| `assignee` | — | Filters to `assignee_id_lcs:{value}` |
+| `activeOnly` | `true` | Excludes COMPLETE, DELETE, CLOSED, CLOSE, INVALID, INACTIVE statuses |
+| `filters` | — | Named filters resolved against the plugin's `searchTreeFilter` configuration |
+| `searchQuery` | — | Free-text search applied against the plugin's `searchTreeQuery` fields |
+| `s` | — | Sort name resolved against the plugin's `searchTreeSort` configuration |
+| `start` | `0` | Row offset |
+| `n` | `10` | Maximum rows |
+
+An advanced variant at `/advanced/{objectType}` bypasses plugin-configured filters and sorts, offering a simpler query path for programmatic access.
+
+A paginating variant at `/advanced/{objectType}/all` pages through all results and returns a flat `List<String>` of Solr document JSON strings.
+
+## People and user search
+
+### Person search by name and contact method
+
+`PersonSearchByNameAndContactMethodAPIController` uses a Solr join to correlate `PERSON` documents with their linked contact method documents.
+
+```
+GET /api/latest/plugin/search/personSearch?name=John*&cm=john@example.com&start=0&n=10
+```
+
+The controller builds:
+
+```
+object_type_s:PERSON AND name:{name} AND {!join from=id to=contact_method_ss}value_parseable:{contactMethod}
+```
+
+Results are sorted `last_name_lcs ASC, first_name_lcs ASC` by default.
+
+### User search
+
+`SearchUsersAPIController` searches ArkCase user records in Solr, supporting both simple name queries and more complex filtered lookups. This is the appropriate endpoint for populating user-picker controls in the UI.
+
+## Suggestions (autocomplete)
+
+`SuggesterAPIController` powers search-as-you-type by querying the `ADVANCED_SUGGESTER_SEARCH` Solr core.
+
+```
+GET /api/latest/plugin/search/suggest?q=case+fil&core=ADVANCED&filter={"ObjectType":"CASE_FILE"}
+```
+
+| Parameter | Default | Description |
+|---|---|---|
+| `q` | Required | Partial query string |
+| `core` | `ADVANCED` | Solr core to query (currently only `ADVANCED` is mapped) |
+| `filter` | — | Repeatable; same JSON filter format as `facetedSearch` |
+
+Hidden documents (`hidden_b:false`) are always excluded from suggestions. The controller returns up to 10 suggestions and applies the same filter-query builder (`FacetedSearchService.buildSolrQuery`) used by faceted search.
+
+## Child object search
+
+`SearchChildrenAPIController` returns child objects of a given parent, using parent-child relationships indexed in Solr.
+
+```
+GET /api/latest/plugin/search/children?parentType=CASE_FILE&parentId=1001&childType=TASK&activeOnly=false&n=10
+```
+
+| Parameter | Default | Description |
+|---|---|---|
+| `parentType` | Required | Object type of the parent (e.g., `CASE_FILE`) |
+| `parentId` | Required | Primary key of the parent |
+| `childType` | `""` | Restricts results to a specific child object type |
+| `activeOnly` | `false` | When `true`, excludes closed/deleted child objects |
+| `exceptDeletedOnly` | `true` | When `true`, excludes deleted children even if `activeOnly` is `false` |
+| `extra` | — | Repeatable additional filter parameters passed to `ChildDocumentsSearchService` |
+| `s` | `""` | Sort specification |
+| `start` | `0` | Row offset |
+| `n` | `10` | Maximum rows |
+
+An `/children/advanced` endpoint provides the same functionality using the advanced Solr core path.
+
+## Specialized search controllers
+
+Several domain-specific search controllers in the search service provide pre-filtered results without requiring the caller to construct Solr syntax:
+
+| Controller | Description |
+|---|---|
+| `CaseFilesSearchByCreatorAPIController` | Case files filtered by the `creator_lcs` field |
+| `CaseFilesSearchByDueDateTimeIntervalAPIController` | Case files with a due date in a given interval |
+| `ComplaintsSearchByAssignedUserAPIController` | Complaints filtered by assignee |
+| `ComplaintsSearchByCreatedDateAPIController` | Complaints filtered by creation date range |
+| `SearchNotificationsAPIController` | Notifications for the current user |
+
+For the full REST API reference, see [Search API](/api/search).

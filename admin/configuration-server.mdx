@@ -1,0 +1,90 @@
+---
+title: "Configuring ArkCase with Spring Cloud Config Server"
+description: "ArkCase uses Spring Cloud Config Server for centralized configuration. Learn how to start the config server, configure properties, and apply settings."
+---
+
+ArkCase centralizes all application configuration through [Spring Cloud Config Server](https://spring.io/projects/spring-cloud-config). Rather than bundling configuration inside the deployed WAR, ArkCase reads property sources from a dedicated config server process at startup and whenever configuration is refreshed. This approach lets you update settings across environments without rebuilding or redeploying the application.
+
+<Note>
+The config server is required starting with ArkCase version 3.3.1. Deployments on earlier versions do not need a separate config server process.
+</Note>
+
+## Starting the config server
+
+The config server ships as a self-contained executable JAR. Download the most recent release from the [`acm-config-server` releases page](https://github.com/ArkCase/acm-config-server/releases), then start it with:
+
+```bash
+java -jar config-server-0.0.1.jar
+```
+
+Replace `0.0.1` with the version you downloaded. The server listens on port **9999** by default. To use a different port, pass the `server.port` system property:
+
+```bash
+java -Dserver.port=8888 -jar config-server-0.0.1.jar
+```
+
+## Configuration properties
+
+ArkCase locates the config server using the `acm.configurationserver.propertyfile` JVM property, which points to `conf.yml` inside the `.arkcase` configuration folder. This file tells the application client (`ConfigurationServiceBootClient`) where to connect and which application profiles to load.
+
+In Tomcat's `bin/setenv.sh` the relevant options look like this (taken directly from the README):
+
+```bash
+export JAVA_OPTS="-Djava.net.preferIPv4Stack=true \
+  -Duser.timezone=GMT \
+  -Djavax.net.ssl.keyStorePassword=password \
+  -Djavax.net.ssl.trustStorePassword=password \
+  -Djavax.net.ssl.keyStore=${user.home}/.arkcase/acm/private/arkcase.ks \
+  -Djavax.net.ssl.trustStore=${user.home}/.arkcase/acm/private/arkcase.ts \
+  -Dspring.profiles.active=ldap \
+  -Dacm.configurationserver.propertyfile=${user.home}/.arkcase/acm/conf.yml \
+  -Xms1024M -Xmx1024M"
+```
+
+The `.arkcase` folder is a separate Git repository ([ArkCase/.arkcase](https://github.com/ArkCase/.arkcase)) that contains all environment-specific YAML files served by the config server.
+
+### How the client reads configuration
+
+`ConfigurationServiceBootClient` fetches configuration over HTTP from the config server using the URL pattern `/{name}/{profile}`. It reads the active application name from the `application.name.active` bootstrap property and the active profiles from `application.profile`. Property sources are merged in reverse order so that environment-specific overrides take precedence over defaults.
+
+Runtime properties (files ending in `-runtime.yaml`) are handled separately from default configuration, allowing changes made through the ArkCase UI to persist across restarts without modifying base configuration files.
+
+## Application profiles
+
+The `-Dspring.profiles.active` JVM property selects which profile the config server returns. The standard profiles are:
+
+<AccordionGroup>
+  <Accordion title="ldap">
+    Enables LDAP authentication and user synchronization. This is the most common production profile. Set with `-Dspring.profiles.active=ldap`.
+  </Accordion>
+  <Accordion title="default">
+    Loaded when no explicit profile is specified. Used mainly in development or standalone testing.
+  </Accordion>
+</AccordionGroup>
+
+Multiple profiles can be activated by separating them with commas. The `ConfigurationServiceBootClient` joins a list of active profiles into a comma-separated string when it calls the config server endpoint.
+
+## Config server integration modules
+
+ArkCase includes two Maven modules that work together to integrate with the config server:
+
+<Columns cols={2}>
+  <Card title="acm-configuration" icon="server">
+    Located in `acm-tool-integrations/acm-configuration`. Contains `ConfigurationServiceBootClient`, the `ConfigurationFacade` API, and initialization classes (`ConfigurationServerPropertySourceInitializer`, `LdapConfigurationPropertySourceInitializer`, `LookupsConfigurationPropertySourceInitializer`) that populate the Spring `Environment` on startup.
+  </Card>
+  <Card title="acm-service-config" icon="sliders">
+    Located in `acm-services/acm-service-config`. Provides the lookups API (`LookupsApiController`, `ConfigLookupDao`) and the `AcmConfig` / `AppConfig` models that expose named configuration groups to the rest of the application.
+  </Card>
+</Columns>
+
+A third module, `acm-services/acm-service-configuration`, provides `ListOfValuesService` and `LookupTableDescriptor` for reading structured lookup tables from the config server.
+
+## Reloading properties
+
+The `acm-tool-integrations/acm-reload-properties` module contains `AcmReloadablePropertiesFactoryBean`, which supports hot-reloading of property files without restarting Tomcat.
+
+At the API level, the `RefreshScopeFacade` interface (in `acm-configuration`) exposes a `refresh()` method that triggers a Spring `RefreshScope` cycle, causing all `@RefreshScope` beans to re-fetch their values from the config server on next access.
+
+<Tip>
+After changing a YAML file in the `.arkcase` repository, commit the change and call the refresh endpoint so that running ArkCase instances pick up the new values without a full restart.
+</Tip>

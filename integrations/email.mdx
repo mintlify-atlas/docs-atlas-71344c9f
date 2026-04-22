@@ -1,0 +1,106 @@
+---
+title: "Email integration with SMTP and Microsoft Exchange"
+description: "ArkCase supports both SMTP and Microsoft Exchange for sending and receiving email. Learn how to configure email and calendar integration."
+---
+
+ArkCase supports two outbound email transports—SMTP and Microsoft Exchange Web Services—and exposes a unified `AcmEmailSenderService` interface so that the rest of the application does not need to know which transport is active. Incoming email is handled by a separate receiver subsystem. Both senders and the receiver are configured through the admin plugin's REST API, which means no application restart is required to change email settings.
+
+## SMTP configuration
+
+The `acm-service-email-smtp` module provides `SmtpService`, which implements `AcmEmailSenderService` using Apache Commons Email and Commons Net. `EmailSenderConfigurationServiceImpl` persists settings via `ConfigurationPropertyService` and validates connectivity by opening a live SMTP session:
+
+```java
+// acm-services/acm-service-email/src/main/java/com/armedia/acm/services/email/sender/service/EmailSenderConfigurationServiceImpl.java:68-113
+public boolean validateSmtpConfiguration(EmailSenderConfig configuration) {
+    if (configuration.getEncryption().equals("ssl-tls")) {
+        authenticatingSmtpClient = new AuthenticatingSMTPClient("TLS", true);
+    } else {
+        authenticatingSmtpClient = new AuthenticatingSMTPClient();
+    }
+    authenticatingSmtpClient.connect(configuration.getHost(), configuration.getPort());
+    if (configuration.getEncryption().equals("starttls")) {
+        authenticatingSmtpClient.execTLS();
+    }
+    authenticatingSmtpClient.auth(
+        AuthenticatingSMTPClient.AUTH_METHOD.LOGIN,
+        configuration.getUsername(), configuration.getPassword());
+}
+```
+
+Supported encryption modes are `off`, `starttls`, and `ssl-tls`. The `EmailSenderConfigurationAPIController` in the admin plugin exposes the configuration over REST:
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/api/v1/plugin/admin/email/configuration` | `GET` | Read current sender config |
+| `/api/v1/plugin/admin/email/configuration` | `PUT` | Write sender config |
+| `/api/v1/plugin/admin/email/configuration/validate` | `PUT` | Test SMTP connectivity |
+| `/api/v1/plugin/admin/email/sender/allowdocuments` | `GET` | Check if document attachments are permitted |
+| `/api/v1/plugin/admin/email/sender/allowattachments` | `GET` | Check if file attachments are permitted |
+| `/api/v1/plugin/admin/email/sender/allowhyperlinks` | `GET` | Check if hyperlinks are permitted |
+
+## Microsoft Exchange
+
+The `acm-service-ms-outlook-integration` module integrates with Microsoft Exchange using Exchange Web Services (EWS), pinned at version **2.0** (`exchange-web-services.version=2.0` in the root `pom.xml`). The `ExchangeWebServicesOutlookDao` implements `OutlookDao` using the EWS Managed API.
+
+Exchange connectivity is modeled by `ExchangeConfiguration`:
+
+```java
+// acm-services/acm-service-ms-outlook-integration/src/main/java/com/armedia/acm/service/outlook/model/ExchangeConfiguration.java
+private boolean integrationEnabled;
+private String  serverVersion;
+private boolean enableAutodiscovery;
+private String  clientAccessServer;
+private String  systemUserEmail    = "no-such-mailbox@armedia.com";
+private String  systemUserEmailPassword = "";
+private String  systemUserId       = "no-such-mailbox@armedia.com";
+```
+
+`ExchangeConfigurationServiceImpl` reads and writes this model. When `enableAutodiscovery` is `true`, ArkCase uses EWS Autodiscover to locate the Exchange endpoint; otherwise, `clientAccessServer` is used directly. The system user account (`systemUserEmail` / `systemUserId`) is a service account that ArkCase uses to manage shared mailboxes and calendar folders on behalf of case participants.
+
+## Calendar integration
+
+The `acm-service-calendar` module defines the `CalendarService` interface and `AcmCalendarAPIController`. The Exchange-backed implementation lives in `acm-service-calendar-integration-exchange`, which maps ArkCase case objects to Exchange calendar folders via `OutlookCalendarAdminService` and `OutlookRecreatableCalendarServiceImpl`.
+
+<Steps>
+  <Step title="Enable Exchange integration">
+    Set `integrationEnabled = true` in `ExchangeConfiguration` via the admin UI or the Exchange configuration REST endpoint.
+  </Step>
+  <Step title="Configure a system user">
+    Set `systemUserEmail` and `systemUserEmailPassword` to a service account that has delegate access to user mailboxes or shared calendar folders.
+  </Step>
+  <Step title="Set the server version">
+    Set `serverVersion` to the Exchange version string (e.g. `Exchange2013_SP1`). Enable `enableAutodiscovery` if your environment supports it, or specify `clientAccessServer` explicitly.
+  </Step>
+  <Step title="Map object types to calendars">
+    Use `AcmCalendarManagementAPIController` (`/api/v1/calendar/configuration`) to assign calendar configurations per ArkCase object type (e.g. CASE_FILE, TASK).
+  </Step>
+</Steps>
+
+## Email receiver
+
+Incoming email is handled by `EmailReceiverConfigurationAPIController`, backed by `EmailReceiverConfigurationServiceImpl`. ArkCase can poll a mailbox and route messages to case files or complaints using pattern-matching filters:
+
+- `CaseFilePatternMailFilter` — matches subjects against a case file ID pattern
+- `ComplaintFilePatternMailFilter` — matches subjects against a complaint ID pattern
+- `AcmObjectPatternMailFilter` — base class for custom filters
+
+The receiver endpoint in the admin plugin:
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/api/v1/plugin/admin/email/receiver/configuration` | `GET` | Read receiver config |
+| `/api/v1/plugin/admin/email/receiver/configuration` | `PUT` | Write receiver config |
+
+## Notification emails
+
+ArkCase's notification system uses `AcmEmailSenderService` to deliver notification emails. Templates are managed by `AcmMailTemplateConfigurationService` and stored as Freemarker templates. The `AcmEmailMentionsService` handles `@mention` notifications within notes and comments.
+
+For notification configuration, see [Notifications](/admin/notifications).
+
+## Configuration via the admin UI
+
+Both the sender and receiver are fully configurable through the ArkCase admin interface without touching configuration files on disk. The admin plugin wires `EmailSenderConfigurationAPIController` and `EmailReceiverConfigurationAPIController` as Spring MVC controllers under `/api/v1/plugin/admin` and `/api/latest/plugin/admin`.
+
+<Note>
+Changing the active email transport (SMTP vs. Exchange) requires selecting the appropriate `AcmEmailSenderService` Spring bean via the application profile. The `SmtpService` bean is active by default; Exchange sending is activated when the MS Outlook integration module is present and `integrationEnabled` is `true`.
+</Note>

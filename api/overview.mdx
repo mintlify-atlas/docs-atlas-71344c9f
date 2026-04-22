@@ -1,0 +1,98 @@
+---
+title: "ArkCase REST API overview"
+description: "The ArkCase REST API covers cases, tasks, documents, search, and notifications. Learn the base URL, versioning scheme, auth, and common error responses."
+---
+
+The ArkCase REST API is a Spring MVC-based JSON API that covers the full lifecycle of case management objects — case files, complaints, tasks, documents, notifications, and search. All endpoints are served by the ArkCase web application and require an authenticated session or token. The API is versioned under the `/api/v1/` prefix, and most endpoints also accept `/api/latest/` as an alias that always points to the current version.
+
+## Base URL
+
+All API endpoints are mounted under the ArkCase web context:
+
+```
+https://<host>/arkcase/api/v1/
+```
+
+Replace `<host>` with the hostname or IP address of your ArkCase server. In a default development installation this is typically `localhost:8080` or `arkcase.local`.
+
+## Authentication
+
+ArkCase supports session-based authentication, token-based authentication, and HTTP Basic authentication. You must authenticate before calling any protected endpoint. See [Authenticating with the ArkCase API](/api/authentication) for full details.
+
+## Request format
+
+- **Content-Type:** `application/json` for JSON bodies; `multipart/form-data` for file uploads.
+- Request bodies are bound using Spring MVC `@RequestBody` (JSON) or `@RequestPart` (multipart).
+- Path variables and query parameters follow standard Spring MVC `@PathVariable` / `@RequestParam` conventions.
+
+## Response format
+
+All endpoints return `application/json` unless noted otherwise. HTTP status codes follow standard REST conventions:
+
+| Status | Meaning |
+|--------|---------|
+| `200 OK` | Request succeeded. |
+| `201 Created` | Resource was created. |
+| `400 Bad Request` | Malformed request or validation failure. |
+| `403 Forbidden` | Authenticated user lacks the required privilege. |
+| `404 Not Found` | Requested resource does not exist. |
+| `500 Internal Server Error` | Unexpected server-side error. |
+
+## Common error responses
+
+ArkCase uses several typed exception classes that map to error responses.
+
+### `AcmAppErrorJsonMsg`
+
+Thrown when a well-understood business rule fails. The exception carries `objectType`, `field`, and a free-form `extra` map of additional context, all serialized to JSON.
+
+```java
+// com.armedia.acm.core.exceptions.AcmAppErrorJsonMsg
+public class AcmAppErrorJsonMsg extends Exception {
+    private String objectType;
+    private String field;
+    private Map<String, Object> extra;
+}
+```
+
+### `AcmObjectNotFoundException`
+
+Thrown when a requested object cannot be found. The response message includes the object type and ID.
+
+```java
+// com.armedia.acm.core.exceptions.AcmObjectNotFoundException
+public class AcmObjectNotFoundException extends Exception {
+    private String objectType;
+    private Long objectId;
+    // getMessage() returns:
+    // "Could not retrieve <objectType> with ID = <objectId>.\n
+    //  Server encountered exception: <message>\n
+    //  Exception type was: '...AcmObjectNotFoundException'."
+}
+```
+
+### `AcmCreateObjectFailedException`
+
+Thrown when a save or create pipeline fails. Typically wraps a `PipelineProcessException` or `PersistenceException`.
+
+## API versioning
+
+All endpoints are registered under `/api/v1/` and also accept `/api/latest/` as a convenience alias. New API versions increment the version segment. There is no separate versioning header; the version is part of the URL path.
+
+## API resource groups
+
+| Resource group | Base path | Description |
+|---|---|---|
+| Case files | `/api/v1/plugin/casefile` | Create, retrieve, update, merge, split, and queue case files. |
+| Complaints | `/api/v1/plugin/complaint` | Create, retrieve, and manage complaints. |
+| Tasks | `/api/v1/plugin/task` | Create ad-hoc tasks, claim, unclaim, complete, and save tasks. |
+| Documents (upload) | `/api/v1/service/ecm` | Upload files, list folder contents, create folders, delete files. |
+| Documents (download) | `/api/v1/plugin/ecm` | Download file content by ECM file ID. |
+| Search | `/api/v1/plugin/search` | Faceted search, advanced Solr queries, type-filtered search, and autocomplete. |
+| Notifications | `/api/v1/plugin/notification` | List, create, and delete notifications. |
+| Email | `/api/v1/service/notification/email` | Send email with attachments. |
+| Authentication token | `/api/v1/authenticationtoken` | Obtain an API token for token-based auth. |
+
+<Note>
+The case file merge endpoint uses the base path `/api/v1/plugin/merge-casefiles` and the split (copy) endpoint uses `/api/v1/plugin/copyCaseFile`. These differ from the standard case file base path.
+</Note>

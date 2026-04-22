@@ -1,0 +1,103 @@
+---
+title: "Alfresco ECM integration in ArkCase"
+description: "ArkCase stores and manages documents in Alfresco. Learn how the ECM service integrates with Alfresco via CMIS, and how content is organized."
+---
+
+ArkCase uses Alfresco as its primary document repository. Every case file, complaint, task, and user profile that generates documents stores those documents in Alfresco. The connection between ArkCase and Alfresco is handled by the `acm-service-ecm` module, which exposes a unified ECM API to the rest of the application while delegating all persistence to Alfresco over the CMIS protocol.
+
+## CMIS protocol
+
+ArkCase communicates with Alfresco using the Content Management Interoperability Services (CMIS) standard. The implementation relies on [Apache Chemistry](https://chemistry.apache.org/) (`chemistry.version=1.1.0`, declared in the root `pom.xml`) together with the Alfresco OpenCMIS extension (`alfresco-opencmis-extension.version=1.1`).
+
+The `acm-camel-context-manager` module wraps every CMIS operation in an Apache Camel route. At startup, `CamelContextManager` reads per-repository configuration files and builds a Camel `DefaultCamelContext` populated with one route per operation per repository:
+
+```java
+// acm-tool-integrations/acm-camel-context-manager/src/main/java/com/armedia/acm/camelcontext/context/CamelContextManager.java
+private void startCamelContext(ApplicationContext applicationContext) throws Exception {
+    CamelContext camelContext = new DefaultCamelContext();
+    camelContext.getRegistry().bind("arkContext", applicationContext);
+    createCamelRoutes(camelContext);
+    createCamelQueues(camelContext);
+    camelContext.start();
+}
+```
+
+The default CMIS repository identifier is `"alfresco"`, defined in `ArkCaseCMISConstants`:
+
+```java
+// acm-tool-integrations/acm-camel-context-manager/src/main/java/com/armedia/acm/camelcontext/arkcase/cmis/ArkCaseCMISConstants.java
+String DEFAULT_CMIS_REPOSITORY_ID = "alfresco";
+String ARKCASE_CMIS_COMPONENT    = "cmis://";
+```
+
+<Note>
+Every CMIS call passes through a `CamelContextManager.send(ArkCaseCMISActions, Map)` call, which resolves the correct repository credentials and queues the operation asynchronously.
+</Note>
+
+## Content organization
+
+ArkCase maps its domain objects to Alfresco folder trees through the concept of an `AcmContainer`. Each container holds an `AcmFolder` whose `cmisFolderId` field stores the node reference in Alfresco. When a file is uploaded, `FileUploadAPIController` resolves the target folder from the container before delegating to `EcmFileService`:
+
+```java
+// acm-services/acm-service-ecm/src/main/java/com/armedia/acm/plugins/ecm/web/api/FileUploadAPIController.java:106-116
+AcmFolder folder = getParentFolder(parentObjectType, parentObjectId, folderId);
+String folderCmisId = folder.getCmisFolderId();
+List<EcmFile> uploaded = getEcmFileService().uploadFiles(
+    authentication, parentObjectType, parentObjectId,
+    fileType, fileLang, folderCmisId, request, session);
+```
+
+Object types such as `CASE_FILE`, `COMPLAINT`, and `TASK` each receive their own folder subtree inside Alfresco, keeping content isolated per business object.
+
+## LDAP sync to Alfresco
+
+The `acm-service-alfresco-ldap-syncer` module keeps the Alfresco internal user directory in sync with the corporate LDAP server. After ArkCase completes its own LDAP sync, `ExternalLdapSyncLauncher` fires an `AcmLdapSyncEvent`; `AlfrescoLdapSyncer` responds by POSTing to the Alfresco Admin Console sync endpoint:
+
+```java
+// acm-services/acm-service-alfresco-ldap-syncer/src/main/java/com/armedia/acm/services/alfresco/ldap/syncer/AlfrescoLdapSyncer.java:90-91
+ListenableFuture<ResponseEntity<SyncResult>> futureEntity =
+    restTemplate.postForEntity(config.getAdminBaseUrl(), entity, SyncResult.class);
+```
+
+The default endpoint is `https://acm-arkcase/alfresco/s/enterprise/admin/admin-sync`, configurable via the `alfresco.admin.baseurl` property in `AlfrescoLdapSyncerConfig`.
+
+## Document operations
+
+`EcmFileService` is the central interface for all document operations. Camel routes in `acm-camel-context-manager` implement each operation as a dedicated route and queue pair:
+
+<AccordionGroup>
+  <Accordion title="Upload">
+    `POST /api/v1/service/ecm/upload` — `FileUploadAPIController.uploadFile()`. Requires `uploadOrReplaceFile` permission on the parent object. Supports standard multipart upload and a chunked variant via `/uploadChunks` + `/mergeChunks`.
+  </Accordion>
+  <Accordion title="Download">
+    Handled by `DownloadDocumentRoute` and `DownloadDocumentQueue`. Streams content from Alfresco back to the browser.
+  </Accordion>
+  <Accordion title="Copy and move">
+    `CopyDocumentRoute` / `CopyDocumentQueue` and `MoveDocumentRoute` / `MoveDocumentQueue` operate on CMIS object IDs. `MoveFolderRoute` handles folder-level moves.
+  </Accordion>
+  <Accordion title="Rename">
+    `RenameDocumentRoute` accepts `newFileName` from the `ArkCaseCMISConstants.NEW_FILE_NAME` header.
+  </Accordion>
+  <Accordion title="Versioning">
+    Each upload against an existing CMIS document creates a new version. The `VERSIONING_STATE` and `CHECKIN_COMMENT` headers control version behavior.
+  </Accordion>
+  <Accordion title="Delete">
+    `DeleteDocumentRoute` and `DeleteFolderRoute` remove content from Alfresco. Soft-delete to the recycle bin is handled by `RecycleBinItemService`.
+  </Accordion>
+</AccordionGroup>
+
+## Alfresco Share in the dev VM
+
+When running the ArkCase Community Edition Vagrant box, Alfresco Share is available at:
+
+```
+https://arkcase-ce.local/share
+```
+
+Use the Alfresco Share interface to browse the raw repository structure, inspect node references, and troubleshoot content issues that are not surfaced by the ArkCase UI.
+
+<Tip>
+The CMIS browser endpoint used by Apache Chemistry is typically `https://arkcase-ce.local/alfresco/api/-default-/public/cmis/versions/1.1/browser`. You can navigate it directly with curl or a CMIS browser to inspect repository state.
+</Tip>
+
+For more information on how users interact with documents inside ArkCase, see [Document management](/features/document-management).
